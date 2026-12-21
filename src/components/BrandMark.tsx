@@ -64,7 +64,7 @@ export const AppLogo: React.FC<{ className?: string }> = ({ className = 'w-11 h-
   }
   return (
     <img
-      src="/src/assets/images/thuraya_app_icon_1795733872029.jpg"
+      src="/icon.svg"
       alt="AL THURAYA"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
