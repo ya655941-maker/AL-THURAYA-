@@ -476,7 +476,7 @@ async function startServer() {
       smsMode: twilioReady ? 'twilio' : 'sandbox',
       voiceMode: twilioReady ? 'twilio' : 'sandbox',
       emailMode: process.env.RESEND_API_KEY ? 'resend' : 'sandbox',
-      googleSignInReady: true,
+      googleSignInReady: Boolean(process.env.GOOGLE_WEB_CLIENT_ID?.trim() || process.env.GOOGLE_CLIENT_ID?.trim()),
     });
   });
 
