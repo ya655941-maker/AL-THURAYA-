@@ -1,30 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0D3B38"/>
-      <stop offset="100%" stop-color="#061619"/>
+    <linearGradient id="navy" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#173A78"/>
+      <stop offset="1" stop-color="#061735"/>
     </linearGradient>
-    <linearGradient id="gold" x1="120" y1="120" x2="392" y2="392" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F3D999"/>
-      <stop offset="100%" stop-color="#B48A3E"/>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF0B0"/>
+      <stop offset=".48" stop-color="#E7B94F"/>
+      <stop offset="1" stop-color="#A96C18"/>
     </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <g stroke="url(#gold)" stroke-width="4" stroke-opacity="0.45">
-    <line x1="150" y1="252" x2="218" y2="270"/>
-    <line x1="218" y1="270" x2="294" y2="210"/>
-    <line x1="294" y1="210" x2="248" y2="152"/>
-    <line x1="294" y1="210" x2="356" y2="168"/>
-    <line x1="294" y1="210" x2="350" y2="266"/>
-    <line x1="218" y1="270" x2="256" y2="346"/>
-    <line x1="256" y1="346" x2="350" y2="266"/>
+  <rect width="512" height="512" rx="112" fill="url(#navy)"/>
+  <circle cx="256" cy="236" r="166" fill="none" stroke="#E7B94F" stroke-opacity=".12" stroke-width="3"/>
+  <path d="M142 316c-21-18-32-43-32-72 0-57 46-103 103-103 16 0 31 4 45 11" fill="none" stroke="url(#gold)" stroke-width="13" stroke-linecap="round"/>
+  <path d="M369 316c21-18 32-43 32-72 0-57-46-103-103-103-16 0-31 4-45 11" fill="none" stroke="url(#gold)" stroke-width="13" stroke-linecap="round"/>
+  <path d="M150 300v-44c0-55 45-100 100-100h12c55 0 100 45 100 100v44c0 55-45 100-100 100h-12c-55 0-100-45-100-100Z" fill="#0B2551" stroke="url(#gold)" stroke-width="10"/>
+  <path d="M202 280h108M202 316h72" stroke="url(#gold)" stroke-width="13" stroke-linecap="round"/>
+  <g filter="url(#glow)" fill="url(#gold)">
+    <path d="M256 64l17 43 43 17-43 17-17 43-17-43-43-17 43-17Z"/>
+    <path d="M365 112l9 23 23 9-23 9-9 23-9-23-23-9 23-9Z"/>
+    <path d="M147 128l8 20 20 8-20 8-8 20-8-20-20-8 20-8Z"/>
   </g>
-  <!-- 7 Pleiades 4-point stars -->
-  <path d="M248 124 L256 144 L276 152 L256 160 L248 180 L240 160 L220 152 L240 144 Z" fill="url(#gold)"/>
-  <path d="M356 144 L363 161 L380 168 L363 175 L356 192 L349 175 L332 168 L349 161 Z" fill="url(#gold)"/>
-  <path d="M294 178 L304 200 L326 210 L304 220 L294 242 L284 220 L262 210 L284 200 Z" fill="url(#gold)"/>
-  <path d="M150 222 L159 243 L180 252 L159 261 L150 282 L141 261 L120 252 L141 243 Z" fill="url(#gold)"/>
-  <path d="M218 244 L225 263 L244 270 L225 277 L218 296 L211 277 L192 270 L211 263 Z" fill="url(#gold)"/>
-  <path d="M350 236 L359 257 L380 266 L359 275 L350 296 L341 275 L320 266 L341 257 Z" fill="url(#gold)"/>
-  <path d="M256 314 L265 337 L288 346 L265 355 L256 378 L247 355 L224 346 L247 337 Z" fill="url(#gold)"/>
+  <circle cx="256" cy="236" r="13" fill="url(#gold)"/>
 </svg>
