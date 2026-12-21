@@ -10,6 +10,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -28,6 +30,7 @@ public class MainActivity extends BridgeActivity {
     private GoogleSignInClient googleSignInClient;
     private ActivityResultLauncher<Intent> googleSignInLauncher;
     private boolean jsBridgeAttached = false;
+    private boolean biometricBridgeAttached = false;
 
     private void enableWebViewCookiesAndBridge() {
         CookieManager cookieManager = CookieManager.getInstance();
@@ -40,7 +43,64 @@ public class MainActivity extends BridgeActivity {
                     webView.addJavascriptInterface(new GoogleAuthJsBridge(), "ThurayaGoogleAuth");
                     jsBridgeAttached = true;
                 }
+                if (!biometricBridgeAttached) {
+                    webView.addJavascriptInterface(new BiometricJsBridge(), "ThurayaBiometric");
+                    biometricBridgeAttached = true;
+                }
             }
+        }
+    }
+
+    private void dispatchBiometricResult(boolean success) {
+        runOnUiThread(() -> {
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                this.bridge.getWebView().evaluateJavascript(
+                    "window.__thurayaResolveBiometric && window.__thurayaResolveBiometric(" + success + ");",
+                    null
+                );
+            }
+        });
+    }
+
+    private class BiometricJsBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return BiometricManager.from(MainActivity.this)
+                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+
+        @JavascriptInterface
+        public void authenticate() {
+            runOnUiThread(() -> {
+                BiometricPrompt prompt = new BiometricPrompt(
+                    MainActivity.this,
+                    ContextCompat.getMainExecutor(MainActivity.this),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            dispatchBiometricResult(true);
+                        }
+
+                        @Override
+                        public void onAuthenticationError(int errorCode, CharSequence errString) {
+                            dispatchBiometricResult(false);
+                        }
+
+                        @Override
+                        public void onAuthenticationFailed() {
+                            // Keep the native prompt open for another biometric attempt.
+                        }
+                    }
+                );
+                BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("فتح تطبيق الثريا")
+                    .setSubtitle("تحقق من هويتك باستخدام بصمة الجهاز")
+                    .setNegativeButtonText("إلغاء")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                    .build();
+                prompt.authenticate(info);
+            });
         }
     }
 
