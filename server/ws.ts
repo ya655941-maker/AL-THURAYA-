@@ -69,7 +69,7 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return map;
 }
 
-function authenticateUpgrade(req: IncomingMessage): { userId: string; sessionId: string } | null {
+async function authenticateUpgrade(req: IncomingMessage): Promise<{ userId: string; sessionId: string } | null> {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
     const ticket = url.searchParams.get('ticket');
@@ -77,7 +77,7 @@ function authenticateUpgrade(req: IncomingMessage): { userId: string; sessionId:
       const entry = wsTickets.get(ticket);
       wsTickets.delete(ticket);
       if (entry && entry.expiresAt > Date.now()) {
-        const session = db
+        const session = await db
           .prepare('SELECT id, user_id, is_verified_2fa, revoked_at FROM sessions WHERE id = ?')
           .get(entry.sessionId) as { id: string; user_id: string; is_verified_2fa: number; revoked_at: number | null } | undefined;
         if (session && !session.revoked_at && session.is_verified_2fa === 1) {
@@ -90,7 +90,7 @@ function authenticateUpgrade(req: IncomingMessage): { userId: string; sessionId:
     const token = cookies['thuraya_session'];
     if (!token) return null;
     const tokenHash = sha256Hex(token);
-    const session = db
+    const session = await db
       .prepare(
         `SELECT s.id, s.user_id, s.is_verified_2fa, s.revoked_at, u.is_banned
          FROM sessions s JOIN users u ON u.id = s.user_id
@@ -108,8 +108,8 @@ function authenticateUpgrade(req: IncomingMessage): { userId: string; sessionId:
   }
 }
 
-function broadcastPresence(userId: string, online: boolean): void {
-  const peerRows = db
+async function broadcastPresence(userId: string, online: boolean): Promise<void> {
+  const peerRows = await db
     .prepare(
       `SELECT DISTINCT cm2.user_id
        FROM chat_members cm1
@@ -118,13 +118,13 @@ function broadcastPresence(userId: string, online: boolean): void {
     )
     .all(userId, userId) as Array<{ user_id: string }>;
 
-  const user = db.prepare('SELECT privacy_last_seen, last_seen_at FROM users WHERE id = ?').get(userId) as
+  const user = await db.prepare('SELECT privacy_last_seen, last_seen_at FROM users WHERE id = ?').get(userId) as
     | { privacy_last_seen: string; last_seen_at: number }
     | undefined;
   if (!user || user.privacy_last_seen === 'nobody') return;
 
   for (const peer of peerRows) {
-    if (!isBlockedBetween(userId, peer.user_id)) {
+    if (!await isBlockedBetween(userId, peer.user_id)) {
       broadcastToUser(peer.user_id, 'presence:update', {
         userId,
         online,
@@ -137,13 +137,13 @@ function broadcastPresence(userId: string, online: boolean): void {
 export function setupWebSocketServer(server: HttpServer): void {
   const wss = new WebSocketServer({ noServer: true });
 
-  server.on('upgrade', (req, socket, head) => {
+  server.on('upgrade', async (req, socket, head) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
     if (pathname !== '/ws') {
       return; // Let Vite or other handlers manage non-/ws upgrades if any
     }
 
-    const auth = authenticateUpgrade(req);
+    const auth = await authenticateUpgrade(req);
     if (!auth) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
@@ -159,7 +159,7 @@ export function setupWebSocketServer(server: HttpServer): void {
     });
   });
 
-  wss.on('connection', (ws: AuthedSocket) => {
+  wss.on('connection', async (ws: AuthedSocket) => {
     const userId = ws.userId!;
     if (!userSockets.has(userId)) {
       userSockets.set(userId, new Set());
@@ -167,14 +167,14 @@ export function setupWebSocketServer(server: HttpServer): void {
     userSockets.get(userId)!.add(ws);
 
     const now = Date.now();
-    db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, userId);
-    broadcastPresence(userId, true);
+    await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, userId);
+    await broadcastPresence(userId, true);
 
     ws.on('pong', () => {
       ws.isAlive = true;
     });
 
-    ws.on('message', (rawData) => {
+    ws.on('message', async (rawData) => {
       try {
         const parsed = JSON.parse(rawData.toString()) as { event?: string; payload?: Record<string, unknown> };
         if (!parsed.event) return;
@@ -183,15 +183,15 @@ export function setupWebSocketServer(server: HttpServer): void {
         if (parsed.event === 'typing:start' || parsed.event === 'typing:stop') {
           const chatId = String(payload.chatId || '');
           if (!chatId) return;
-          const isMember = db
+          const isMember = await db
             .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
             .get(chatId, userId);
           if (!isMember) return;
-          const members = db
+          const members = await db
             .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id != ?')
             .all(chatId, userId) as Array<{ user_id: string }>;
           for (const m of members) {
-            if (!isBlockedBetween(userId, m.user_id)) {
+            if (!await isBlockedBetween(userId, m.user_id)) {
               broadcastToUser(m.user_id, parsed.event, { chatId, userId });
             }
           }
@@ -201,16 +201,16 @@ export function setupWebSocketServer(server: HttpServer): void {
         if (parsed.event === 'receipt:delivered') {
           const messageId = String(payload.messageId || '');
           if (!messageId) return;
-          const msg = db
+          const msg = await db
             .prepare('SELECT id, chat_id, sender_id FROM messages WHERE id = ?')
             .get(messageId) as { id: string; chat_id: string; sender_id: string } | undefined;
           if (!msg || msg.sender_id === userId) return;
-          const isMember = db
+          const isMember = await db
             .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
             .get(msg.chat_id, userId);
           if (!isMember) return;
           const ts = Date.now();
-          db.prepare(
+          await db.prepare(
             `INSERT INTO message_receipts (message_id, user_id, delivered_at)
              VALUES (?, ?, ?)
              ON CONFLICT(message_id, user_id) DO UPDATE SET delivered_at = COALESCE(delivered_at, excluded.delivered_at)`
@@ -228,27 +228,27 @@ export function setupWebSocketServer(server: HttpServer): void {
           const calleeId = String(payload.calleeId || '');
           const callType = payload.callType === 'video' ? 'video' : 'audio';
           const chatId = payload.chatId ? String(payload.chatId) : null;
-          if (!calleeId || calleeId === userId || isBlockedBetween(userId, calleeId)) return;
+          if (!calleeId || calleeId === userId || await isBlockedBetween(userId, calleeId)) return;
 
-          const callee = db
+          const callee = await db
             .prepare('SELECT id, is_banned FROM users WHERE id = ?')
             .get(calleeId) as { id: string; is_banned: number } | undefined;
           if (!callee || callee.is_banned === 1) return;
 
           if (chatId) {
-            const callerMember = db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
-            const calleeMember = db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, calleeId);
+            const callerMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
+            const calleeMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, calleeId);
             if (!callerMember || !calleeMember) return;
           }
 
           const callId = generateId('call');
           const startedAt = Date.now();
-          db.prepare(
+          await db.prepare(
             `INSERT INTO calls (id, caller_id, callee_id, chat_id, call_type, status, started_at)
              VALUES (?, ?, ?, ?, ?, 'ringing', ?)`
           ).run(callId, userId, calleeId, chatId, callType, startedAt);
 
-          const caller = db
+          const caller = await db
             .prepare('SELECT id, display_name, avatar_url FROM users WHERE id = ?')
             .get(userId) as { id: string; display_name: string; avatar_url: string } | undefined;
 
@@ -277,7 +277,7 @@ export function setupWebSocketServer(server: HttpServer): void {
           const targetUserId = String(payload.targetUserId || '');
           if (!callId || !targetUserId) return;
 
-          const call = db
+          const call = await db
             .prepare('SELECT * FROM calls WHERE id = ? AND (caller_id = ? OR callee_id = ?)')
             .get(callId, userId, userId) as
             | { id: string; caller_id: string; callee_id: string; started_at: number; status: string }
@@ -285,17 +285,17 @@ export function setupWebSocketServer(server: HttpServer): void {
           if (!call) return;
 
           const expectedPeerId = call.caller_id === userId ? call.callee_id : call.caller_id;
-          if (targetUserId !== expectedPeerId || isBlockedBetween(userId, expectedPeerId)) return;
+          if (targetUserId !== expectedPeerId || await isBlockedBetween(userId, expectedPeerId)) return;
 
           if (parsed.event === 'call:accept') {
-            db.prepare("UPDATE calls SET status = 'active' WHERE id = ?").run(callId);
+            await db.prepare("UPDATE calls SET status = 'active' WHERE id = ?").run(callId);
           } else if (parsed.event === 'call:decline') {
-            db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(Date.now(), callId);
+            await db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(Date.now(), callId);
           } else if (parsed.event === 'call:end') {
             const endedAt = Date.now();
             const durationSec = call.status === 'active' ? Math.max(1, Math.round((endedAt - call.started_at) / 1000)) : 0;
             const nextStatus = call.status === 'ringing' ? 'missed' : 'ended';
-            db.prepare('UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?').run(
+            await db.prepare('UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?').run(
               nextStatus,
               endedAt,
               durationSec,
@@ -310,14 +310,14 @@ export function setupWebSocketServer(server: HttpServer): void {
       }
     });
 
-    ws.on('close', () => {
+    ws.on('close', async () => {
       const set = userSockets.get(userId);
       if (set) {
         set.delete(ws);
         if (set.size === 0) {
           userSockets.delete(userId);
-          db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
-          broadcastPresence(userId, false);
+          await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
+          await broadcastPresence(userId, false);
         }
       }
     });

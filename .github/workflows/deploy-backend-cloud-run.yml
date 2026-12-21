@@ -1,0 +1,127 @@
+name: Deploy AL THURAYA backend to Cloud Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_deployment:
+        description: I explicitly approve deploying this branch to the configured Cloud Run service
+        required: true
+        default: false
+        type: boolean
+      confirm_cloud_costs:
+        description: I reviewed and approve any Google Cloud and GitHub Actions charges caused by deployment
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  guard:
+    name: Validate deployment approval
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require explicit deployment and billing approval
+        env:
+          CONFIRM_DEPLOYMENT: ${{ inputs.confirm_deployment }}
+          CONFIRM_CLOUD_COSTS: ${{ inputs.confirm_cloud_costs }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          if [ "$REF_NAME" != "refs/heads/add-thuraya-android-source-and-apk-workflow" ]; then
+            echo "::error::Deployments are restricted to add-thuraya-android-source-and-apk-workflow."
+            exit 1
+          fi
+          if [ "$CONFIRM_DEPLOYMENT" != "true" ] || [ "$CONFIRM_CLOUD_COSTS" != "true" ]; then
+            echo "::error::Both deployment and cloud-cost approval inputs must be true."
+            exit 1
+          fi
+
+  deploy:
+    name: Build, deploy, and verify health
+    needs: guard
+    if: inputs.confirm_deployment && inputs.confirm_cloud_costs
+    runs-on: ubuntu-latest
+    environment: backend-production
+    steps:
+      - name: Checkout approved branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: add-thuraya-android-source-and-apk-workflow
+
+      - name: Verify deployment configuration
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          SERVICE_NAME: ${{ vars.GCP_SERVICE_NAME }}
+          RUNTIME_SERVICE_ACCOUNT: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+          WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          DEPLOYER_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+        run: |
+          for value in "$PROJECT_ID" "$REGION" "$SERVICE_NAME" "$RUNTIME_SERVICE_ACCOUNT" \
+            "$WORKLOAD_IDENTITY_PROVIDER" "$DEPLOYER_SERVICE_ACCOUNT"; do
+            if [ -z "$value" ]; then
+              echo "::error::Set all required GCP_* repository variables before dispatching this workflow."
+              exit 1
+            fi
+          done
+
+      - name: Authenticate to Google Cloud using Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy existing backend to Cloud Run
+        id: deploy
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          SERVICE_NAME: ${{ vars.GCP_SERVICE_NAME }}
+          RUNTIME_SERVICE_ACCOUNT: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+        run: |
+          gcloud run deploy "$SERVICE_NAME" \
+            --source . \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --service-account "$RUNTIME_SERVICE_ACCOUNT" \
+            --port 8080 \
+            --allow-unauthenticated \
+            --set-env-vars NODE_ENV=production \
+            --set-secrets "DATABASE_URL=thuraya-database-url:latest,SUPABASE_URL=thuraya-supabase-url:latest,SUPABASE_SERVICE_ROLE_KEY=thuraya-supabase-service-role-key:latest,SESSION_SECRET=thuraya-session-secret:latest" \
+            --quiet
+          SERVICE_URL="$(gcloud run services describe "$SERVICE_NAME" \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --format='value(status.url)')"
+          if [ -z "$SERVICE_URL" ]; then
+            echo "::error::Cloud Run did not return a service URL."
+            exit 1
+          fi
+          echo "service_url=$SERVICE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for PostgreSQL and private Storage health
+        env:
+          SERVICE_URL: ${{ steps.deploy.outputs.service_url }}
+        run: |
+          for attempt in $(seq 1 30); do
+            status="$(curl --silent --show-error --output /tmp/health.json --write-out '%{http_code}' \
+              "$SERVICE_URL/api/health" || true)"
+            if [ "$status" = "200" ] && jq -e \
+              '.ok == true and .database == "supabase-postgres" and .attachments == "supabase-private"' \
+              /tmp/health.json >/dev/null; then
+              echo "Deployment healthy at $SERVICE_URL"
+              cat /tmp/health.json
+              exit 0
+            fi
+            echo "Health check $attempt/30 returned HTTP $status; waiting 20 seconds."
+            sleep 20
+          done
+          echo "::error::Cloud Run health check did not confirm PostgreSQL and private Storage readiness."
+          if [ -f /tmp/health.json ]; then cat /tmp/health.json; fi
+          exit 1

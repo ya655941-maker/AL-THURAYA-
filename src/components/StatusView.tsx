@@ -19,6 +19,7 @@ export const StatusView: React.FC<{
   const [allowedIds, setAllowedIds] = useState<string[]>([]);
   const [contacts, setContacts] = useState<PeerUser[]>([]);
   const [mediaUrl, setMediaUrl] = useState('');
+  const [mediaStoragePath, setMediaStoragePath] = useState('');
   const [uploading, setUploading] = useState(false);
 
   const [viewingStatus, setViewingStatus] = useState<StatusItem | null>(null);
@@ -48,6 +49,7 @@ export const StatusView: React.FC<{
     try {
       const up = await uploadMediaFile(file);
       setMediaUrl(up.url);
+      setMediaStoragePath(up.storagePath);
       setStatusType(up.mime.startsWith('video/') ? 'video' : 'image');
     } finally {
       setUploading(false);
@@ -58,11 +60,12 @@ export const StatusView: React.FC<{
     e.preventDefault();
     await apiRequest('/api/statuses', {
       method: 'POST',
-      body: { type: statusType, content, mediaUrl, bgColor, privacy, allowedIds },
+      body: { type: statusType, content, mediaUrl: mediaStoragePath, bgColor, privacy, allowedIds },
     });
     setCreateOpen(false);
     setContent('');
     setMediaUrl('');
+    setMediaStoragePath('');
     await loadStatuses();
   };
 
@@ -212,6 +215,7 @@ export const StatusView: React.FC<{
                 onClick={() => {
                   setStatusType('text');
                   setMediaUrl('');
+                  setMediaStoragePath('');
                 }}
                 className={`flex-1 min-h-[42px] rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 border ${
                   statusType === 'text' ? 'bg-[#0D5C54] text-white border-[#0D5C54]' : 'border-slate-200 dark:border-slate-700'

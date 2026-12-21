@@ -461,7 +461,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         body: {
           type: kind,
           content: file.name,
-          mediaUrl: uploaded.url,
+          mediaUrl: uploaded.storagePath,
           mediaName: uploaded.name,
           mediaSize: uploaded.size,
           mediaMime: uploaded.mime,
@@ -500,7 +500,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             body: {
               type: 'audio',
               content: lang === 'ar' ? 'رسالة صوتية' : 'Voice message',
-              mediaUrl: uploaded.url,
+              mediaUrl: uploaded.storagePath,
               mediaName: uploaded.name,
               mediaSize: uploaded.size,
               mediaMime: uploaded.mime,

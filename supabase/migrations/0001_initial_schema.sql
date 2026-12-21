@@ -1,6 +1,6 @@
 -- AL-THURAYA: PostgreSQL schema baseline for Supabase.
--- Prepared from server/db.ts. This creates tables only; it does NOT switch the
--- Node.js server from SQLite to PostgreSQL or migrate existing SQLite data.
+-- The Node.js server uses this schema. Applying it does not migrate existing
+-- SQLite data; use scripts/migrate-sqlite-to-supabase.ts for that one-time import.
 -- Keep integer 0/1 flags and BIGINT millisecond timestamps for current API compatibility.
 
 CREATE TABLE IF NOT EXISTS users (

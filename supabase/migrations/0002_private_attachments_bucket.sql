@@ -2,7 +2,7 @@
 -- The Node.js API must upload/download via Supabase Storage using a server-only
 -- service-role key and must issue authenticated signed URLs. Never expose the
 -- service-role key in the Android app or public client configuration.
--- This migration provisions the bucket only; it does not yet change server.ts.
+-- The Node.js API checks that this bucket exists and remains private at startup.
 
 INSERT INTO storage.buckets (id, name, public, file_size_limit)
 VALUES ('thuraya-attachments', 'thuraya-attachments', false, 52428800)

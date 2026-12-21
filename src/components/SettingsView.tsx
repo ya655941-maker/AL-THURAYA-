@@ -148,7 +148,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const up = await uploadMediaFile(file);
       const res = await apiRequest<{ user: UserProfile }>('/api/profile', {
         method: 'PATCH',
-        body: { avatarUrl: up.url },
+        body: { avatarUrl: up.storagePath },
       });
       onUserUpdated(res.user);
       notify(lang === 'ar' ? 'تم تحديث الصورة الشخصية' : 'Avatar updated');

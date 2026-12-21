@@ -257,6 +257,7 @@ export async function apiRequest<T = Record<string, unknown>>(
 
 export async function uploadMediaFile(file: File | Blob, filename?: string): Promise<{
   url: string;
+  storagePath: string;
   name: string;
   size: number;
   mime: string;
