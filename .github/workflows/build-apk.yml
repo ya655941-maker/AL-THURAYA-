@@ -69,6 +69,14 @@ jobs:
           cd android
           ./gradlew assembleDebug --no-daemon
 
+      - name: Verify APK identity and signing certificate
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -f "$APK"
+          "$AAPT" dump badging "$APK" | grep -E "^(package:|application-label:)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
