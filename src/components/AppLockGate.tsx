@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Fingerprint, Lock } from 'lucide-react';
 import type { Language } from '../types';
 import { AppLogo } from './BrandMark';
+import { authenticateNativeBiometric } from '../utils/biometric';
 
 interface AppLockGateProps {
   lang: Language;
@@ -38,21 +39,13 @@ export const AppLockGate: React.FC<AppLockGateProps> = ({
   };
 
   const handleBiometric = async () => {
-    if (!biometricCredentialId || !window.PublicKeyCredential) return;
-    try {
-      setError(null);
-      const rawId = Uint8Array.from(atob(biometricCredentialId), (c) => c.charCodeAt(0));
-      await navigator.credentials.get({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          allowCredentials: [{ id: rawId, type: 'public-key' }],
-          userVerification: 'required',
-          timeout: 60000,
-        },
-      });
+    if (!biometricCredentialId) return;
+    setError(null);
+    const authenticated = await authenticateNativeBiometric();
+    if (authenticated) {
       onUnlock();
-    } catch {
-      setError(lang === 'ar' ? 'تعذر التحقق بالبصمة، استخدم رمز القفل' : 'Biometric failed, use PIN');
+    } else {
+      setError(lang === 'ar' ? 'تعذر التحقق ببصمة الجهاز. استخدم رمز القفل أو فعّل البصمة من إعدادات الهاتف.' : 'Biometric verification failed. Use your PIN or enable biometrics in device settings.');
     }
   };
 
