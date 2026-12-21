@@ -340,34 +340,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleEnrollBiometric = async () => {
-    if (!window.PublicKeyCredential) {
-      notify(lang === 'ar' ? 'المتصفح لا يدعم WebAuthn Biometrics' : 'WebAuthn biometrics unsupported', true);
+    if (!hasNativeBiometric()) {
+      notify(lang === 'ar' ? 'لم يتم العثور على بصمة أو قفل حيوي مدعوم في الهاتف' : 'No supported device biometric is available', true);
       return;
     }
-    try {
-      const cred = (await navigator.credentials.create({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          rp: { name: 'AL THURAYA' },
-          user: {
-            id: new TextEncoder().encode(user.id),
-            name: user.phone.startsWith('google:') ? user.google_email || user.display_name : user.phone,
-            displayName: user.display_name,
-          },
-          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-          authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required' },
-          timeout: 60000,
-        },
-      })) as PublicKeyCredential | null;
-      if (cred) {
-        const b64Id = btoa(String.fromCharCode(...new Uint8Array(cred.rawId)));
-        const existingHash = localStorage.getItem('thuraya_app_lock_hash');
-        onConfigureAppLock(existingHash, b64Id);
-        notify(lang === 'ar' ? 'تم ربط بصمة الجهاز بنجاح' : 'Device biometrics linked');
-      }
-    } catch {
-      notify(lang === 'ar' ? 'تعذر تسجيل البصمة على هذا الجهاز' : 'Biometric enrollment canceled or unsupported', true);
+    const verified = await authenticateNativeBiometric();
+    if (!verified) {
+      notify(lang === 'ar' ? 'لم ينجح التحقق بالبصمة. حاول مرة أخرى.' : 'Biometric verification was not completed', true);
+      return;
     }
+    const existingHash = localStorage.getItem('thuraya_app_lock_hash');
+    onConfigureAppLock(existingHash, 'native-biometric-v1');
+    notify(lang === 'ar' ? 'تم تفعيل بصمة الهاتف بنجاح' : 'Device biometrics enabled');
   };
 
   const handleRevokeSession = async (id: string) => {
