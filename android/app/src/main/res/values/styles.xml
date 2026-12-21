@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="colorPrimary">#0D5C54</item>
-        <item name="colorPrimaryDark">#0B1114</item>
-        <item name="colorAccent">#B48A3E</item>
+        <item name="colorPrimary">#173A78</item>
+        <item name="colorPrimaryDark">#061735</item>
+        <item name="colorAccent">#E7B94F</item>
     </style>
 
     <style name="AppTheme.NoActionBarLaunch" parent="AppTheme">
