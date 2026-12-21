@@ -2,7 +2,7 @@ name: Build AL THURAYA Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, add-thuraya-android-source-and-apk-workflow]
   pull_request:
     branches: [main]
   workflow_dispatch:
