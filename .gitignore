@@ -1,0 +1,19 @@
+node_modules/
+build/
+dist/
+coverage/
+dev-dist/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Local Android/Firebase configuration and signing credentials
+**/google-services.json
+**/google-services__*.json
+android/app/src/main/assets/public/
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx

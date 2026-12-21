@@ -1,0 +1,3 @@
+-keep class com.thuraya.messenger.** { *; }
+-keepattributes *Annotation*
+-dontwarn com.getcapacitor.**

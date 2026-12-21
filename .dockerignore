@@ -1,0 +1,14 @@
+node_modules
+data
+uploads
+.git
+.env
+.env.*
+!.env.example
+.aistudio
+coverage
+*.log
+*.zip
+debug.keystore
+android/app/build
+android/.gradle

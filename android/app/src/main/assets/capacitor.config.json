@@ -1,0 +1,23 @@
+{
+	"appId": "com.thuraya.messenger",
+	"appName": "AL THURAYA - الثريا",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": false
+	},
+	"plugins": {
+		"PushNotifications": {
+			"presentationOptions": [
+				"badge",
+				"sound",
+				"alert"
+			]
+		},
+		"SplashScreen": {
+			"launchShowDuration": 1500,
+			"backgroundColor": "#0B1114",
+			"showSpinner": false
+		}
+	}
+}
