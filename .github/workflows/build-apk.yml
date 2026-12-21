@@ -19,6 +19,9 @@ jobs:
   build-android:
     name: Build debug APK (com.thuraya.messenger)
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -38,7 +41,16 @@ jobs:
           java-version: '21'
 
       - name: Install Android SDK packages
-        run: sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+        run: |
+          sdkmanager_path="$(find "$ANDROID_HOME/cmdline-tools" -type f -executable -name sdkmanager -print -quit)"
+          if [ -z "$sdkmanager_path" ]; then
+            echo "Android SDK command-line tools were not found in $ANDROID_HOME/cmdline-tools" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$sdkmanager_path" --sdk_root="$ANDROID_HOME" --licenses
+          set -o pipefail
+          "$sdkmanager_path" --sdk_root="$ANDROID_HOME" --install "platforms;android-36" "build-tools;36.0.0"
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
