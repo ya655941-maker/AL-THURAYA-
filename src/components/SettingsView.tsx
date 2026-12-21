@@ -27,6 +27,7 @@ import { signInWithGoogleUnified } from '../lib/firebase';
 import type { Language, PrivacyLevel, SessionItem, ThemeMode, UserProfile } from '../types';
 import { apiRequest, normalizeDigits, resolveApiUrl, uploadMediaFile } from '../utils/api';
 import { sha256Client } from './AppLockGate';
+import { authenticateNativeBiometric, hasNativeBiometric } from '../utils/biometric';
 import { BrandAvatar, PWAInstallButton } from './BrandMark';
 
 interface SettingsViewProps {
