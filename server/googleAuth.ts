@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 
 export const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'al-thuraya-1ac21';
 export const GOOGLE_WEB_CLIENT_ID =
-  process.env.GOOGLE_WEB_CLIENT_ID ||
+  process.env.GOOGLE_WEB_CLIENT_ID?.trim() ||
+  process.env.GOOGLE_CLIENT_ID?.trim() ||
   '634313832888-9q5nunop3an97tvd969hed9nhi50k2rh.apps.googleusercontent.com';
 
 const FIREBASE_CERTS_URL =
