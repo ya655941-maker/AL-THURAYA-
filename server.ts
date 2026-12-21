@@ -878,8 +878,16 @@ async function startServer() {
        VALUES (?, ?, ?, 'account_recovery', ?, ?, ?)`
     ).run(challengeId, user.id, email, hashSecret(code), now + 10 * 60_000, now);
 
-    const delivery = await sendRecoveryEmail(email, code, 'استعادة الحساب');
-    res.json({ challengeId, deliveryMode: delivery.mode, sandboxCode: delivery.sandboxCode });
+    try {
+      const delivery = await sendRecoveryEmail(email, code, 'استعادة الحساب');
+      res.json({ challengeId, deliveryMode: delivery.mode, sandboxCode: delivery.sandboxCode });
+    } catch (err) {
+      logAudit(user.id, 'ACCOUNT_RECOVERY_DELIVERY_FAILED', (err as Error).message, ip);
+      res.status(503).json({
+        error: 'RECOVERY_DELIVERY_UNAVAILABLE',
+        message: 'خدمة إرسال رمز الاستعادة غير متاحة حالياً. لم يتم إرسال أي رمز؛ يرجى المحاولة لاحقاً.',
+      });
+    }
   });
 
   app.post('/api/auth/recover/confirm', (req: Request, res: Response) => {
