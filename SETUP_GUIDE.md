@@ -47,7 +47,7 @@ The PostgreSQL API/Storage/WebSocket integration test is opt-in. Point it at a d
 
 ## Deployment and readiness
 
-`.github/workflows/deploy-backend-cloud-run.yml` prepares a **manual-only** deployment to Google Cloud Run. It has no push trigger and is restricted to `add-thuraya-android-source-and-apk-workflow`. It requires explicit workflow-dispatch approval for deployment and Google Cloud/GitHub Actions costs. It uses GitHub OIDC Workload Identity Federation; it does not store a Google service-account key.
+`.github/workflows/deploy-backend-cloud-run.yml` prepares a **manual-only** deployment to Google Cloud Run from `main`. It has no push trigger and requires explicit workflow-dispatch approval for deployment and Google Cloud/GitHub Actions costs. It uses GitHub OIDC Workload Identity Federation; it does not store a Google service-account key.
 
 Before enabling it, the project owner must review Cloud Run, Cloud Build, Artifact Registry, Secret Manager, and GitHub Actions pricing/quotas, configure a `backend-production` GitHub Environment with required reviewers, configure Google Workload Identity Federation, and grant the deployer/runtime service accounts only the required IAM roles. Add these repository variables: `GCP_PROJECT_ID`, `GCP_REGION`, `GCP_SERVICE_NAME`, `GCP_RUNTIME_SERVICE_ACCOUNT`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, and `GCP_DEPLOYER_SERVICE_ACCOUNT`.
 
