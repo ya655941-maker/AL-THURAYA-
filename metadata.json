@@ -1,0 +1,12 @@
+{
+  "name": "الثريا – AL THURAYA",
+  "description": "تطبيق الثريا – AL THURAYA للمراسلة الفورية والمكالمات المشفرة والتواصل الاجتماعي الآمن.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
