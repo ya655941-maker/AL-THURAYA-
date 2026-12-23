@@ -1,36 +1,23 @@
-# AL-THURAYA hosting migration: Render + Turso + Backblaze B2
+# Render + Turso + Backblaze B2
 
-Status: implementation plan only. This document does not claim that the backend has been migrated or deployed.
+The backend runtime on this branch uses Turso/libSQL and Backblaze B2's S3-compatible API. PostgreSQL and Supabase are not runtime dependencies. Legacy Supabase migration SQL remains in the repository as historical material and is not used by the Render service.
 
-## Verified current architecture
+## Runtime configuration
 
-- The Node.js/Express backend uses `pg` and requires a PostgreSQL `DATABASE_URL`.
-- `server/db.ts` uses PostgreSQL transactions and a SQL translator that converts SQLite-style question-mark parameters to PostgreSQL parameters.
-- Database health checks query PostgreSQL's `information_schema`.
-- Private attachments use Supabase Storage through `@supabase/supabase-js`.
-- The existing migration script is specifically SQLite-to-Supabase/PostgreSQL; it is not a Turso migration.
-- `render.yaml` defines a free Render web service, but it does not provide database or object-storage credentials.
+Set `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `B2_KEY_ID`, `B2_APPLICATION_KEY`, `B2_BUCKET`, `B2_REGION`, `B2_ENDPOINT`, and `SESSION_SECRET` in Render's environment settings. The B2 bucket must be private; health checks verify bucket access, while bucket visibility itself must be configured and confirmed in the Backblaze account.
 
-## Required work before deployment
+Run `npm run db:migrate-turso` once against a new, empty Turso database before the first deployment. Do not apply the baseline to a database with existing tables. The migration importer `npm run db:migrate-sqlite` only writes to an empty target and does not delete source data.
 
-1. Introduce a Turso/libSQL database adapter while preserving the existing `db.prepare().get/all/run` call contract.
-2. Replace PostgreSQL-specific transaction types and SQL with libSQL-compatible transactions. Audit every transaction callback and every SQL statement for PostgreSQL-only syntax.
-3. Add a versioned Turso schema migration. Do not run the old SQLite-to-Supabase importer against Turso.
-4. Add a Backblaze B2 S3-compatible private object-storage adapter. Keep objects private; use short-lived signed download URLs and server-only credentials.
-5. Update startup health checks to verify Turso connectivity, required tables, and B2 configuration without exposing credentials.
-6. Update environment examples and Render configuration. Secrets must be entered in Render's environment settings, never committed to Git or included in the APK.
-7. Add adapter tests for database reads, writes, transactions, attachment upload, signed download, and error handling.
-8. Build and run tests on the migration branch before any deployment.
+## Render service
 
-## Data safety and rollout
+`render.yaml` selects `compat/render-turso-b2`, the free web service, the Node 22 runtime, `npm ci --include=dev && npm run build`, `npm start`, and `/api/health`. Automatic deploys are disabled until the owner has configured provider credentials and explicitly deploys the branch. Render does not provision the database, object bucket, delivery provider, or any secret.
 
-- Do not delete, overwrite, or migrate production data automatically.
-- Take and verify a backup before any data migration.
-- Keep the existing `main` branch unchanged until the migration is tested and explicitly approved for merge.
-- Do not trigger a paid service or deployment without checking its pricing and receiving explicit approval.
+## Tests and limits
 
-## Known production limitations
+The backend integration test provisions a temporary local libSQL database and a local S3-compatible HTTP stub. It tests login, message persistence, private file uploads and signed URLs, statuses, and WebSocket tickets/events without production credentials. Successful local tests do not verify account quotas, production bucket privacy, SMS/email delivery, or a live Render URL.
 
-- Render's free web service may sleep when idle and may have cold starts.
-- SMS and voice OTP require a configured delivery provider such as Twilio and may incur charges.
-- A successful APK build is not proof that the backend is deployed or that real-time messaging works.
+Render's free service may sleep when idle and cold-start. Turso, B2, SMS, and email usage are subject to their providers' current free quotas and prices. Check current billing before creating resources or enabling paid delivery.
+
+## Deployment status
+
+No live Render deployment is claimed. Deployment requires owner-controlled Turso and B2 credentials, an already-initialized database and private bucket, and access to a Render account connected to this repository. Do not add any of those secrets to GitHub source files or Android assets.

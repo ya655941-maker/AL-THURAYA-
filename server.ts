@@ -484,11 +484,13 @@ async function startServer() {
       ok: true,
       app: 'AL THURAYA',
       packageId: 'com.thuraya.messenger',
-      database: 'supabase-postgres',
-      attachments: 'supabase-private',
-      smsMode: twilioReady ? 'twilio' : 'sandbox',
-      voiceMode: twilioReady ? 'twilio' : 'sandbox',
-      emailMode: process.env.RESEND_API_KEY ? 'resend' : 'sandbox',
+      database: 'turso-libsql',
+      attachments: 'backblaze-b2',
+      smsMode: twilioReady ? 'twilio' : process.env.NODE_ENV === 'production' ? 'unconfigured' : 'sandbox',
+      voiceMode: twilioReady ? 'twilio' : process.env.NODE_ENV === 'production' ? 'unconfigured' : 'sandbox',
+      emailMode: process.env.RESEND_API_KEY
+        ? 'resend'
+        : process.env.NODE_ENV === 'production' ? 'unconfigured' : 'sandbox',
       googleSignInReady: Boolean(process.env.GOOGLE_WEB_CLIENT_ID?.trim() || process.env.GOOGLE_CLIENT_ID?.trim()),
     });
   }));
@@ -1778,7 +1780,7 @@ async function startServer() {
             `SELECT ${SAFE_USER_COLUMNS} FROM users
              WHERE id != ? AND is_banned = 0
                AND (
-                 display_name ILIKE ?
+                 LOWER(display_name) LIKE LOWER(?)
                  OR phone = ?
                  OR (google_email IS NOT NULL AND LOWER(google_email) LIKE LOWER(?))
                  OR (? != '' AND phone NOT LIKE 'google:%' AND phone LIKE ?)
@@ -2127,7 +2129,11 @@ async function startServer() {
              WHERE m.chat_id = ?
                AND m.deleted_for_all = 0
                AND m.id NOT IN (SELECT message_id FROM message_hidden_for WHERE user_id = ?)
-               AND (m.content ILIKE ? OR m.media_name ILIKE ? OR m.location_label ILIKE ?)
+               AND (
+                 LOWER(m.content) LIKE LOWER(?)
+                 OR LOWER(m.media_name) LIKE LOWER(?)
+                 OR LOWER(m.location_label) LIKE LOWER(?)
+               )
              ORDER BY m.created_at ASC LIMIT 300`
           )
           .all(chatId, userId, `%${q}%`, `%${q}%`, `%${q}%`)
@@ -2141,7 +2147,7 @@ async function startServer() {
           )
           .all(chatId, userId);
 
-    res.json({ messages: rows.map(async (r) => await formatMessageRow(r, userId)) });
+    res.json({ messages: await Promise.all(rows.map((row) => formatMessageRow(row, userId))) });
   }));
 
   app.post('/api/chats/:chatId/messages', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
@@ -2914,6 +2920,15 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start AL THURAYA server:', err instanceof Error ? err.name : 'UnknownError');
+  let detail = err instanceof Error ? err.message : 'Unknown error';
+  for (const secret of [
+    process.env.TURSO_AUTH_TOKEN,
+    process.env.B2_KEY_ID,
+    process.env.B2_APPLICATION_KEY,
+    process.env.SESSION_SECRET,
+  ]) {
+    if (secret) detail = detail.replaceAll(secret, '[redacted]');
+  }
+  console.error('Failed to start AL THURAYA server:', detail);
   process.exit(1);
 });

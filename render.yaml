@@ -3,7 +3,9 @@ services:
     name: al-thuraya-messenger
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    branch: compat/render-turso-b2
+    autoDeploy: false
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -11,3 +13,21 @@ services:
         value: 22.14.0
       - key: NODE_ENV
         value: production
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      - key: B2_BUCKET
+        sync: false
+      - key: B2_REGION
+        sync: false
+      - key: B2_ENDPOINT
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: VITE_FIREBASE_API_KEY
+        sync: false

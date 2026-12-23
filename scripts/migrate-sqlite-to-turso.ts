@@ -3,8 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { ATTACHMENTS_BUCKET, db, getStorageClient, prepareTransaction } from '../server/db.ts';
-import { checkAttachmentStorage } from '../server/storage.ts';
+import { db, prepareTransaction } from '../server/db.ts';
+import { checkAttachmentStorage, deleteAttachmentObject, uploadAttachmentObject } from '../server/storage.ts';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as {
@@ -113,7 +113,7 @@ async function migrate(): Promise<void> {
       return Number(count.count);
     }));
     if (targetCounts.some((count) => count !== 0)) {
-      throw new Error('Supabase tables must be empty before migration; export and verify any existing target data first.');
+      throw new Error('Turso tables must be empty before migration; export and verify any existing target data first.');
     }
 
     const attachments = new Map<string, LegacyAttachment>();
@@ -139,14 +139,11 @@ async function migrate(): Promise<void> {
     const uploadedKeys = new Set<string>();
     try {
       for (const attachment of attachments.values()) {
-        const { error } = await getStorageClient().storage.from(ATTACHMENTS_BUCKET).upload(
+        await uploadAttachmentObject(
           attachment.storageKey,
           fs.readFileSync(attachment.filePath),
-          { contentType: 'application/octet-stream', upsert: false }
+          'application/octet-stream'
         );
-        if (error) {
-          throw new Error(`Could not migrate legacy attachment ${attachment.filename}.`);
-        }
         uploadedKeys.add(attachment.storageKey);
       }
 
@@ -195,15 +192,18 @@ async function migrate(): Promise<void> {
       for (let index = 0; index < TABLES.length; index += 1) {
         console.log(`${TABLES[index]}: ${sourceCounts[index]} rows`);
       }
-      console.log(`Migrated ${uploadedKeys.size} unique attachment objects.`);
+      console.log(`Migrated ${uploadedKeys.size} unique B2 attachment objects.`);
     } catch (error) {
-      if (uploadedKeys.size > 0) {
-        const { error: cleanupError } = await getStorageClient().storage
-          .from(ATTACHMENTS_BUCKET)
-          .remove([...uploadedKeys]);
-        if (cleanupError) {
-          throw new AggregateError([error, cleanupError], 'Migration failed and uploaded attachment cleanup also failed.');
+      const cleanupErrors: unknown[] = [];
+      for (const key of uploadedKeys) {
+        try {
+          await deleteAttachmentObject(key);
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
         }
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], 'Migration failed and uploaded B2 attachment cleanup also failed.');
       }
       throw error;
     }
@@ -214,7 +214,7 @@ async function migrate(): Promise<void> {
 
 migrate()
   .catch((error: unknown) => {
-    console.error('SQLite migration failed:', error instanceof Error ? error.message : 'Unknown error');
+    console.error('SQLite-to-Turso migration failed:', error instanceof Error ? error.message : 'Unknown error');
     process.exitCode = 1;
   })
   .finally(async () => {

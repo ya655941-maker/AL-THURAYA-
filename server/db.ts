@@ -1,111 +1,124 @@
-import { Pool, type PoolClient, type QueryResultRow } from 'pg';
-import { types } from 'pg';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { createClient, type Client, type InValue, type ResultSet, type Transaction } from '@libsql/client';
 import crypto from 'node:crypto';
-import { postgresSql } from './sql.ts';
 
-types.setTypeParser(20, (value) => {
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : value;
-});
-
-const databaseUrl = process.env.DATABASE_URL?.trim();
+const databaseUrl = process.env.TURSO_DATABASE_URL?.trim();
+const authToken = process.env.TURSO_AUTH_TOKEN?.trim();
 if (!databaseUrl) {
-  throw new Error('DATABASE_URL is required. Configure the Supabase PostgreSQL connection string.');
-}
-const parsedDatabaseUrl = new URL(databaseUrl);
-if (!['postgres:', 'postgresql:'].includes(parsedDatabaseUrl.protocol)) {
-  throw new Error('DATABASE_URL must use the PostgreSQL protocol.');
+  throw new Error('TURSO_DATABASE_URL is required.');
 }
 
-const supabaseUrl = process.env.SUPABASE_URL?.trim();
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-if (!supabaseUrl || !supabaseServiceRoleKey) {
-  throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for private attachment storage.');
+const isLocalDatabase = databaseUrl.startsWith('file:');
+if (!/^(libsql|https):\/\//i.test(databaseUrl) && !(isLocalDatabase && process.env.NODE_ENV !== 'production')) {
+  throw new Error('TURSO_DATABASE_URL must use libsql://, https://, or a local file: URL outside production.');
+}
+if (!isLocalDatabase && !authToken) {
+  throw new Error('TURSO_AUTH_TOKEN is required for a remote Turso database.');
 }
 
-const parsedSupabaseUrl = new URL(supabaseUrl);
+const b2KeyId = process.env.B2_KEY_ID?.trim();
+const b2ApplicationKey = process.env.B2_APPLICATION_KEY?.trim();
+const b2Bucket = process.env.B2_BUCKET?.trim();
+const b2Region = process.env.B2_REGION?.trim();
+const b2Endpoint = process.env.B2_ENDPOINT?.trim();
+if (!b2KeyId || !b2ApplicationKey || !b2Bucket || !b2Region || !b2Endpoint) {
+  throw new Error('B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET, B2_REGION, and B2_ENDPOINT are required.');
+}
+
+let parsedB2Endpoint: URL;
+try {
+  parsedB2Endpoint = new URL(b2Endpoint);
+} catch {
+  throw new Error('B2_ENDPOINT must be a valid HTTPS Backblaze B2 S3 endpoint.');
+}
 const isLocalTestEndpoint = process.env.NODE_ENV === 'test' &&
-  parsedSupabaseUrl.protocol === 'http:' &&
-  ['localhost', '127.0.0.1'].includes(parsedSupabaseUrl.hostname);
-if (!isLocalTestEndpoint && (parsedSupabaseUrl.protocol !== 'https:' || !parsedSupabaseUrl.hostname.endsWith('.supabase.co'))) {
-  throw new Error('SUPABASE_URL must be an HTTPS Supabase project URL.');
+  parsedB2Endpoint.protocol === 'http:' &&
+  ['localhost', '127.0.0.1'].includes(parsedB2Endpoint.hostname);
+if ((!isLocalTestEndpoint && parsedB2Endpoint.protocol !== 'https:') ||
+    (!isLocalTestEndpoint && !parsedB2Endpoint.hostname.endsWith('.backblazeb2.com')) ||
+    parsedB2Endpoint.username !== '' ||
+    parsedB2Endpoint.password !== '' ||
+    parsedB2Endpoint.pathname !== '/' ||
+    parsedB2Endpoint.search !== '' ||
+    parsedB2Endpoint.hash !== '') {
+  throw new Error('B2_ENDPOINT must be an HTTPS Backblaze B2 S3 endpoint.');
+}
+if (!/^[a-z0-9-]+$/i.test(b2Region)) {
+  throw new Error('B2_REGION must be a valid Backblaze region name.');
 }
 
-export const ATTACHMENTS_BUCKET = process.env.SUPABASE_ATTACHMENTS_BUCKET?.trim() || 'thuraya-attachments';
-const poolMax = Number(process.env.DB_POOL_MAX || 10);
-if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 50) {
-  throw new Error('DB_POOL_MAX must be an integer between 1 and 50.');
-}
-const databaseSsl = process.env.DATABASE_SSL?.trim().toLowerCase() !== 'false';
-if (process.env.NODE_ENV === 'production' && !databaseSsl) {
-  throw new Error('DATABASE_SSL=false is not allowed in production.');
-}
+const clientConfig = {
+  url: databaseUrl,
+  ...(authToken ? { authToken } : {}),
+};
+const client = createClient(clientConfig);
 
-const pool = new Pool({
-  connectionString: databaseUrl,
-  ssl: databaseSsl ? { rejectUnauthorized: true } : false,
-  max: poolMax,
-  connectionTimeoutMillis: 10_000,
-  idleTimeoutMillis: 30_000,
-  application_name: 'al-thuraya-server',
-});
-
-let storageClient: SupabaseClient | null = null;
-export function getStorageClient(): SupabaseClient {
-  if (!storageClient) {
-    storageClient = createClient(supabaseUrl!, supabaseServiceRoleKey!, {
-      auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
-    });
-  }
-  return storageClient;
-}
-
-type QueryExecutor = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
-type RunResult = { changes: number; lastInsertRowid: null };
+type QueryExecutor = Pick<Client, 'execute'> | Pick<Transaction, 'execute'>;
+type RunResult = { changes: number; lastInsertRowid: bigint | null };
 type PreparedStatement = {
-  get: <T extends QueryResultRow = Record<string, unknown>>( ...params: unknown[]) => Promise<T | undefined>;
-  all: <T extends QueryResultRow = Record<string, unknown>>( ...params: unknown[]) => Promise<T[]>;
+  get: <T extends Record<string, unknown> = Record<string, unknown>>(...params: unknown[]) => Promise<T | undefined>;
+  all: <T extends Record<string, unknown> = Record<string, unknown>>(...params: unknown[]) => Promise<T[]>;
   run: (...params: unknown[]) => Promise<RunResult>;
 };
 
+function toSqlValue(value: unknown): InValue {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'bigint' ||
+    typeof value === 'boolean' ||
+    value instanceof Uint8Array ||
+    value instanceof Date
+  ) {
+    return value;
+  }
+  throw new TypeError('Unsupported value passed to a libSQL query.');
+}
+
+function queryArgs(params: unknown[]): InValue[] {
+  return params.map(toSqlValue);
+}
+
 function prepareOn(executor: QueryExecutor, sql: string): PreparedStatement {
-  const query = postgresSql(sql);
   return {
-    async get<T extends QueryResultRow = Record<string, unknown>>(...params: unknown[]): Promise<T | undefined> {
-      const result = await executor.query<T>(query, params);
-      return result.rows[0];
+    async get<T extends Record<string, unknown> = Record<string, unknown>>(...params: unknown[]): Promise<T | undefined> {
+      const result = await executor.execute({ sql, args: queryArgs(params) });
+      return result.rows[0] as unknown as T | undefined;
     },
-    async all<T extends QueryResultRow = Record<string, unknown>>(...params: unknown[]): Promise<T[]> {
-      const result = await executor.query<T>(query, params);
-      return result.rows;
+    async all<T extends Record<string, unknown> = Record<string, unknown>>(...params: unknown[]): Promise<T[]> {
+      const result = await executor.execute({ sql, args: queryArgs(params) });
+      return result.rows as unknown as T[];
     },
     async run(...params: unknown[]): Promise<RunResult> {
-      const result = await executor.query(query, params);
-      return { changes: result.rowCount ?? 0, lastInsertRowid: null };
+      const result = await executor.execute({ sql, args: queryArgs(params) });
+      return {
+        changes: result.rowsAffected,
+        lastInsertRowid: result.lastInsertRowid ?? null,
+      };
     },
   };
 }
 
 export const db = {
   prepare(sql: string): PreparedStatement {
-    return prepareOn(pool, sql);
+    return prepareOn(client, sql);
   },
-  async query(sql: string, params: unknown[] = []) {
-    return pool.query(postgresSql(sql), params);
+  async query(sql: string, params: unknown[] = []): Promise<ResultSet> {
+    return client.execute({ sql, args: queryArgs(params) });
   },
-  async transaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await pool.connect();
+  async transaction<T>(callback: (transaction: Transaction) => Promise<T>): Promise<T> {
+    const transaction = await client.transaction('write');
     try {
-      await client.query('BEGIN');
-      const result = await callback(client);
-      await client.query('COMMIT');
+      const result = await callback(transaction);
+      await transaction.commit();
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
+      try {
+        await transaction.rollback();
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'Database transaction failed and rollback could not complete.');
+      }
       throw error;
-    } finally {
-      client.release();
     }
   },
   async healthCheck(): Promise<void> {
@@ -114,25 +127,24 @@ export const db = {
       'messages', 'message_receipts', 'message_hidden_for', 'calls', 'statuses', 'status_views',
       'blocks', 'reports', 'audit_logs', 'server_metrics',
     ];
-    const result = await pool.query<{ table_name: string }>(
-      `SELECT table_name
-       FROM information_schema.tables
-       WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
-      [requiredTables]
+    const result = await client.execute(
+      `SELECT name AS table_name FROM sqlite_master
+       WHERE type = 'table' AND name IN (${requiredTables.map(() => '?').join(', ')})`,
+      queryArgs(requiredTables),
     );
-    const actualTables = new Set(result.rows.map((row) => row.table_name));
+    const actualTables = new Set(result.rows.map((row) => String(row.table_name)));
     const missingTables = requiredTables.filter((table) => !actualTables.has(table));
     if (missingTables.length > 0) {
-      throw new Error(`Supabase schema is missing tables: ${missingTables.join(', ')}`);
+      throw new Error(`Turso schema is missing tables: ${missingTables.join(', ')}`);
     }
   },
   async close(): Promise<void> {
-    await pool.end();
+    client.close();
   },
 };
 
-export function prepareTransaction(client: PoolClient, sql: string): PreparedStatement {
-  return prepareOn(client, sql);
+export function prepareTransaction(transaction: Transaction, sql: string): PreparedStatement {
+  return prepareOn(transaction, sql);
 }
 
 export const SAFE_USER_COLUMNS = `
@@ -205,9 +217,9 @@ export async function restoreDbBackupSnapshot(snapshot: {
   if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== 'object') {
     throw new Error('Invalid backup snapshot format');
   }
-  await db.transaction(async (client) => {
+  await db.transaction(async (transaction) => {
     for (const table of [...BACKUP_TABLES].reverse()) {
-      await prepareTransaction(client, `DELETE FROM ${table}`).run();
+      await prepareTransaction(transaction, `DELETE FROM ${table}`).run();
     }
     for (const table of BACKUP_TABLES) {
       const rows = snapshot.tables?.[table];
@@ -218,7 +230,7 @@ export async function restoreDbBackupSnapshot(snapshot: {
         const placeholders = cols.map(() => '?').join(', ');
         const values = cols.map((column) => row[column]);
         await prepareTransaction(
-          client,
+          transaction,
           `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`
         ).run(...values);
       }

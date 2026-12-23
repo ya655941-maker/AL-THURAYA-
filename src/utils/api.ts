@@ -112,19 +112,19 @@ export async function testServerHealth(customOrigin?: string): Promise<{
     try {
       parsed = new URL(base);
     } catch {
-      return { ok: false, error: 'صيغة رابط الخادم غير صحيحة. استخدم رابط https:// كامل ينتهي بـ .run.app أو .onrender.com.' };
+      return { ok: false, error: 'صيغة رابط الخادم غير صحيحة. استخدم رابط https:// كامل من خدمة الخادم المنشورة.' };
     }
     const host = parsed.hostname.toLowerCase();
     if (host === 'ai.studio' || host.endsWith('.ai.studio')) {
       return {
         ok: false,
-        error: 'هذا رابط صفحة العرض في AI Studio وليس رابط خادم Cloud Run. استخدم رابط الخادم الذي ينتهي بـ .run.app بعد النشر.',
+        error: 'هذا رابط صفحة AI Studio وليس رابط خادم. استخدم رابط الخدمة المنشورة على Render أو Cloud Run.',
       };
     }
     if (host.includes('example.com')) {
       return {
         ok: false,
-        error: 'أدخل رابط خادمك الحقيقي (مثل رابط Cloud Run الذي ينتهي بـ .run.app) وليس رابطاً مثالياً.',
+        error: 'أدخل رابط خادمك المنشور على الإنترنت، وليس رابطاً مثالياً.',
       };
     }
   }
@@ -142,7 +142,7 @@ export async function testServerHealth(customOrigin?: string): Promise<{
       if (resp.status === 404) {
         return {
           ok: false,
-          error: 'الرابط يصل إلى Google Cloud Run ولكن الخدمة غير منشورة بعد (404). أكمل Publish / Deploy ثم أعد الفحص.',
+          error: 'وصل الرابط إلى الخادم لكن مسار API غير موجود (404). تحقق من نشر الخدمة والمسار ثم أعد الفحص.',
         };
       }
       return { ok: false, error: `HTTP ${resp.status}` };
@@ -164,7 +164,7 @@ export async function testServerHealth(customOrigin?: string): Promise<{
     const friendly = isAbort
       ? 'انتهت مهلة الاتصال بالخادم (DNS أو شبكة الهاتف بطيئة). تحقق من الإنترنت وحاول مجدداً.'
       : /failed to fetch|networkerror|load failed/i.test(rawMsg)
-        ? 'تعذر الوصول إلى الخادم أو حل عنوانه (DNS). تأكد من اتصال الإنترنت وصحة رابط Cloud Run العام الذي ينتهي بـ .run.app.'
+        ? 'تعذر الوصول إلى الخادم أو حل عنوانه (DNS). تحقق من اتصال الإنترنت ورابط الخدمة المنشور.'
         : rawMsg || 'تعذر الوصول إلى الخادم';
     return { ok: false, error: friendly };
   } finally {
