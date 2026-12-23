@@ -1,0 +1,37 @@
+name: Validate Turso schema
+
+on:
+  push:
+    branches: [compat/render-turso-b2]
+    paths:
+      - 'turso/**'
+      - 'tests/turso-schema.test.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/turso-schema.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'turso/**'
+      - 'tests/turso-schema.test.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/turso-schema.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  turso-schema:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Test Turso schema
+        run: npx tsx --test tests/turso-schema.test.ts
