@@ -376,10 +376,12 @@ async function formatMessageRow(row: Record<string, unknown>, viewerId: string) 
 }
 
 async function startServer() {
+  // Free local mode generates and persists its own secret on first boot;
+  // Supabase/production deployments keep requiring an explicit secret.
+  ensureLocalSessionSecret();
   if (process.env.NODE_ENV === 'production' && (process.env.SESSION_SECRET?.trim().length || 0) < 32) {
     throw new Error('Production requires a SESSION_SECRET with at least 32 characters.');
   }
-  ensureLocalSessionSecret();
   await db.healthCheck();
   await checkAttachmentStorage();
 
