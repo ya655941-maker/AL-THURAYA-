@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff } from 'lucide-react';
 import type { Language } from '../types';
 import { BrandAvatar } from './BrandMark';
+import { apiRequest } from '../utils/api';
 
 export interface ActiveCallSession {
   callId: string;
@@ -130,12 +131,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const initPeerConnection = async () => {
     if (pcRef.current) return pcRef.current;
-    const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
-    });
+    // TURN relay credentials come from the server so calls also connect on
+    // mobile networks that block direct peer-to-peer traffic.
+    let iceServers: RTCIceServer[] = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ];
+    try {
+      const res = await apiRequest<{ iceServers: RTCIceServer[] }>('/api/rtc/ice-servers');
+      if (Array.isArray(res.iceServers) && res.iceServers.length > 0) iceServers = res.iceServers;
+    } catch {
+      // fall back to public STUN
+    }
+    if (pcRef.current) return pcRef.current;
+    const pc = new RTCPeerConnection({ iceServers });
     pcRef.current = pc;
 
     try {

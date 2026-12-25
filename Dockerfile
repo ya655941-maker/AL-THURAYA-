@@ -1,30 +1,21 @@
-FROM node:22-slim AS builder
+FROM node:26-alpine AS build
+RUN apk upgrade --no-cache
 WORKDIR /app
-
-COPY package.json ./
-RUN npm install --no-audit --no-fund
-
+COPY package*.json ./
+RUN npm install
 COPY . .
-RUN npm run build
-
-FROM node:22-slim AS runner
+# The build needs dev dependencies; they are removed before the copy below.
+RUN npm run build && npm prune --omit=dev
+FROM node:26-alpine
+# The date keys the build cache so this layer installs today's OS fixes; AppJet keeps it current on deploy.
+RUN echo "os-refresh 2026-12-25" && apk upgrade --no-cache
 WORKDIR /app
+COPY --from=build /app ./
 ENV NODE_ENV=production
 ENV PORT=8080
-
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
-
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/server ./server
-COPY --from=builder /app/server.ts ./server.ts
-COPY --from=builder /app/src ./src
-COPY --from=builder /app/public ./public
-COPY --from=builder /app/android ./android
-COPY --from=builder /app/.github ./.github
-COPY --from=builder /app/index.html /app/vite.config.ts /app/capacitor.config.ts /app/tsconfig.json /app/render.yaml /app/.nvmrc /app/SETUP_GUIDE.md /app/.env.example /app/Dockerfile /app/.dockerignore /app/metadata.json ./
-
-RUN mkdir -p /app/data /app/uploads
-
 EXPOSE 8080
-CMD ["npm", "start"]
+# IMPORTANT: your server MUST listen on 0.0.0.0 and process.env.PORT.
+RUN mkdir -p /app /home/appjet && chown -R 10001:10001 /app /home/appjet
+ENV HOME=/home/appjet
+USER 10001:10001
+CMD ["npm","start"]

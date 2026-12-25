@@ -208,6 +208,19 @@ public class MainActivity extends BridgeActivity {
         enableWebViewCookiesAndBridge();
     }
 
+    // Route the physical Android Back button through the WebView history first.
+    // ChatWorkspace adds a history entry while a conversation is open; popping it
+    // dispatches popstate and returns to the chat list instead of closing the app.
+    @Override
+    public void onBackPressed() {
+        if (this.bridge != null && this.bridge.getWebView() != null
+            && this.bridge.getWebView().canGoBack()) {
+            this.bridge.getWebView().goBack();
+            return;
+        }
+        super.onBackPressed();
+    }
+
     @Override
     public void onPause() {
         CookieManager.getInstance().flush();

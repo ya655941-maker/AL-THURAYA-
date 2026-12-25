@@ -1,6 +1,6 @@
 const config = {
   appId: 'com.thuraya.messenger',
-  appName: 'الثريا',
+  appName: 'قناة الثريا',
   webDir: 'dist',
   server: {
     androidScheme: 'https',
@@ -14,7 +14,7 @@ const config = {
     },
     SplashScreen: {
       launchShowDuration: 1500,
-      backgroundColor: '#0B1114',
+      backgroundColor: '#071A3B',
       showSpinner: false,
     },
   },

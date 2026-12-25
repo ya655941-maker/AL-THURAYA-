@@ -48,13 +48,13 @@ test('OTP auth, private upload, messaging, statuses, and WebSocket ticket work w
     res.statusCode = 404;
     res.end(JSON.stringify({ message: 'not found' }));
   });
-  storage.listen(0, '127.0.0.1');
+  storage.listen(0, '0.0.0.0');
   await once(storage, 'listening');
   const storageAddress = storage.address();
   assert.ok(storageAddress && typeof storageAddress !== 'string');
 
   const portServer = createServer();
-  portServer.listen(0, '127.0.0.1');
+  portServer.listen(0, '0.0.0.0');
   await once(portServer, 'listening');
   const address = portServer.address();
   assert.ok(address && typeof address !== 'string');

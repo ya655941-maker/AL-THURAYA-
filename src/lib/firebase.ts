@@ -181,7 +181,7 @@ function buildFirebaseWebError(err: unknown, lang: Language): GoogleSignInClient
 }
 
 export async function consumeGoogleRedirectResult(lang: Language = 'ar'): Promise<UnifiedGoogleSignInResult | null> {
-  if (typeof window === 'undefined' || Capacitor.isNativePlatform()) {
+  if (typeof window === 'undefined' || Capacitor.isNativePlatform() || !firebaseConfig.apiKey) {
     return null;
   }
   try {

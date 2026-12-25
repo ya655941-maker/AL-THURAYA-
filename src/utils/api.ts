@@ -3,7 +3,7 @@
 // 2. Saved custom server URL in localStorage (non-secret URL setting for APK users).
 // 3. When packaged inside a Capacitor/AppMama/Android WebView, fall back to DEFAULT_APK_BACKEND_ORIGIN.
 // 4. On normal web/PWA hosts, use same-origin ('').
-export const DEFAULT_APK_BACKEND_ORIGIN = 'https://ais-pre-civwahdhd75nkqxoggcjqz-699227324877.europe-west3.run.app';
+export const DEFAULT_APK_BACKEND_ORIGIN = 'https://c60d99aqme.dev.onappjet.com';
 const SERVER_URL_STORAGE_KEY = 'thuraya_server_url';
 
 const ARABIC_INDIC_MAP: Record<string, string> = {

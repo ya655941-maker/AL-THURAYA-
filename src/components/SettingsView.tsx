@@ -422,6 +422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h2 className="text-2xl font-bold text-slate-900 dark:text-white">{dict.settings}</h2>
         <div className="flex items-center gap-2">
           <PWAInstallButton lang={lang} />
+          {user.role === 'admin' && (
           <button
             type="button"
             disabled={downloadingZip}
@@ -431,6 +432,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Download className="w-4 h-4" />
             <span>{downloadingZip ? (lang === 'ar' ? 'جارٍ التجهيز...' : 'Preparing...') : dict.downloadZip}</span>
           </button>
+          )}
         </div>
       </div>
 
