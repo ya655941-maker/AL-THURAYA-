@@ -1593,10 +1593,11 @@ async function startServer() {
       if (!closed && !res.writableEnded) res.write(': ping\n\n');
     }, 15_000);
     const close = () => {
-      if (closed) return;
-      closed = true;
+      if (closed || res.writableEnded) return;
       clearInterval(heartbeat);
-      if (!res.writableEnded) res.end();
+      // Let the response close handler run registerRealtimeStream cleanup.
+      // Marking closed here would skip cleanup and leave this user stuck online.
+      res.end();
     };
     const cleanup = await registerRealtimeStream({
       userId: auth.userId,
