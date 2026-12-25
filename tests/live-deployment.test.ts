@@ -33,7 +33,7 @@ test('deployed Thuraya server: health, auth, chat, WebSocket message, history, s
   assert.equal(health.database, 'local-sqlite');
   assert.equal(health.mode, 'free-local');
 
-  const suffix = String(Date.now()).slice(-7) + String(Math.floor(Math.random() * 90) + 10);
+  const suffix = String(Date.now()).slice(-6);
   const alice = await signup(LIVE_URL, `+9677${suffix}1`, 'أليس');
   const bob = await signup(LIVE_URL, `+9677${suffix}2`, 'بوب');
   assert.ok(alice.token && alice.userId && bob.token && bob.userId);
