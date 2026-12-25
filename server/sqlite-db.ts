@@ -157,7 +157,7 @@ export const localDb = {
     return withLock(async () => {
       const database = await ensureDatabase();
       if (isRowSql(sql)) {
-        const rows = await directStatement(database, sql, false).all(sql, ...params);
+        const rows = await directStatement(database, sql, false).all(...params);
         return { rows, rowCount: rows.length };
       }
       return executeClientQuery(database, sql, params);
@@ -208,7 +208,7 @@ async function executeClientQuery(
   params: unknown[]
 ): Promise<{ rows: unknown[]; rowCount: number }> {
   if (isRowSql(sql)) {
-    const rows = await directStatement(database, sql, false).all(sql, ...params);
+    const rows = await directStatement(database, sql, false).all(...params);
     return { rows, rowCount: rows.length };
   }
   if (isWriteSql(sql)) {
