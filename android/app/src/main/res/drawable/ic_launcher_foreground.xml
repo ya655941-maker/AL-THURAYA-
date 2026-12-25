@@ -4,26 +4,13 @@
     android:height="108dp"
     android:viewportWidth="512"
     android:viewportHeight="512">
-    <path
-        android:fillColor="#0B2551"
-        android:strokeColor="#E7B94F"
-        android:strokeWidth="12"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M150,300 L150,256 C150,201 195,156 250,156 L262,156 C317,156 362,201 362,256 L362,300 C362,355 317,400 262,400 L250,400 C195,400 150,355 150,300 Z"/>
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#F4D98B"
-        android:strokeWidth="13"
-        android:strokeLineCap="round"
-        android:pathData="M202,280 L310,280 M202,316 L274,316"/>
-    <path
-        android:fillColor="#F4D98B"
-        android:pathData="M256,64 L273,107 L316,124 L273,141 L256,184 L239,141 L196,124 L239,107 Z"/>
-    <path
-        android:fillColor="#E7B94F"
-        android:pathData="M365,112 L374,135 L397,144 L374,153 L365,176 L356,153 L333,144 L356,135 Z"/>
-    <path
-        android:fillColor="#E7B94F"
-        android:pathData="M147,128 L155,148 L175,156 L155,164 L147,184 L139,164 L119,156 L139,148 Z"/>
+    <path android:fillColor="#071A3B" android:pathData="M0,0h512v512h-512z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#D99A27" android:strokeWidth="9"
+        android:pathData="M256,82a174,174 0,1 0,0.1 0 M256,256m-205,0a205,92 -28,1 0,410 0a205,92 -28,1 0,-410 0"/>
+    <path android:fillColor="#F8D66D" android:strokeColor="#FFF0A5" android:strokeWidth="5"
+        android:pathData="M256,58 L286,207 L435,256 L286,286 L256,454 L226,286 L77,256 L226,207 Z"/>
+    <path android:fillColor="#09224B" android:strokeColor="#F8D66D" android:strokeWidth="4"
+        android:pathData="M256,104 L272,226 L394,256 L272,272 L256,408 L240,272 L118,256 L240,226 Z"/>
+    <path android:fillColor="#E8B94D" android:pathData="M256,166 L274,238 L346,256 L274,274 L256,346 L238,274 L166,256 L238,238 Z"/>
+    <path android:fillColor="#FFF9D8" android:pathData="M267,256a11,11 0,1 1,-22 0a11,11 0,1 1,22 0"/>
 </vector>
