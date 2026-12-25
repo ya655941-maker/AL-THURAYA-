@@ -1394,7 +1394,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleSendText} className="flex w-full min-w-0 items-center gap-2">
+                <form onSubmit={handleSendText} className="flex w-full min-w-0 flex-row-reverse items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setShowAttachMenu((v) => !v)}
