@@ -2176,7 +2176,8 @@ async function startServer() {
           )
           .all(chatId, userId);
 
-    res.json({ messages: rows.map(async (r) => await formatMessageRow(r, userId)) });
+    const formattedMessages = await Promise.all(rows.map((r) => formatMessageRow(r, userId)));
+    res.json({ messages: formattedMessages });
   }));
 
   app.post('/api/chats/:chatId/messages', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
