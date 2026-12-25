@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, Image as ImageIcon, Plus, Trash2, Type, Video, X } from 'lucide-react';
+import { Eye, Image as ImageIcon, Plus, Send, Trash2, Type, Video, X } from 'lucide-react';
 import type { Language, PeerUser, StatusItem, UserProfile } from '../types';
 import { apiRequest, resolveApiUrl, uploadMediaFile } from '../utils/api';
 import { BrandAvatar } from './BrandMark';
@@ -23,6 +23,21 @@ export const StatusView: React.FC<{
   const [uploading, setUploading] = useState(false);
 
   const [viewingStatus, setViewingStatus] = useState<StatusItem | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [replyState, setReplyState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+
+  const handleReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!viewingStatus || !replyText.trim() || replyState === 'sending') return;
+    setReplyState('sending');
+    try {
+      await apiRequest(`/api/statuses/${viewingStatus.id}/reply`, { method: 'POST', body: { content: replyText.trim() } });
+      setReplyText('');
+      setReplyState('sent');
+    } catch {
+      setReplyState('error');
+    }
+  };
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const loadStatuses = async () => {
@@ -314,7 +329,7 @@ export const StatusView: React.FC<{
 
       {/* Status Story Viewer */}
       {viewingStatus && (
-        <div className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col justify-between p-5">
+        <div className="fixed inset-0 z-[70] bg-black text-white flex flex-col justify-between p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <BrandAvatar src={viewingStatus.avatarUrl} name={viewingStatus.displayName} />
@@ -337,7 +352,7 @@ export const StatusView: React.FC<{
               )}
               <button
                 type="button"
-                onClick={() => setViewingStatus(null)}
+                onClick={() => { setViewingStatus(null); setReplyText(''); setReplyState('idle'); }}
                 className="min-h-[44px] min-w-[44px] rounded-xl bg-white/10 flex items-center justify-center"
               >
                 <X className="w-5 h-5" />
@@ -378,6 +393,33 @@ export const StatusView: React.FC<{
                   </div>
                 ))
               )}
+            </div>
+          )}
+          {viewingStatus.userId !== currentUser.id && (
+            <form onSubmit={handleReply} className="max-w-xl w-full mx-auto flex items-center gap-2">
+              <input
+                value={replyText}
+                onChange={(e) => { setReplyText(e.target.value); if (replyState !== 'sending') setReplyState('idle'); }}
+                maxLength={2000}
+                placeholder={lang === 'ar' ? 'رُدّ على الحالة…' : 'Reply to status…'}
+                aria-label={lang === 'ar' ? 'رد على الحالة' : 'Reply to status'}
+                className="flex-1 min-h-[44px] rounded-xl bg-white/10 px-4 text-sm text-white placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#14B8A6]"
+              />
+              <button
+                type="submit"
+                disabled={!replyText.trim() || replyState === 'sending'}
+                aria-label={lang === 'ar' ? 'إرسال' : 'Send'}
+                className="min-h-[44px] min-w-[44px] rounded-xl bg-[#0D5C54] flex items-center justify-center disabled:opacity-50"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          )}
+          {viewingStatus.userId !== currentUser.id && replyState !== 'idle' && replyState !== 'sending' && (
+            <div className={`max-w-xl w-full mx-auto mt-2 text-xs ${replyState === 'sent' ? 'text-emerald-300' : 'text-red-300'}`}>
+              {replyState === 'sent'
+                ? (lang === 'ar' ? 'تم إرسال ردك في المحادثة' : 'Reply sent to chat')
+                : (lang === 'ar' ? 'تعذر إرسال الرد' : 'Could not send reply')}
             </div>
           )}
         </div>

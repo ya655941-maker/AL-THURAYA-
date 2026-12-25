@@ -8,8 +8,9 @@ android {
         applicationId "com.thuraya.messenger"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.0.2"
+        // CI passes -PTHURAYA_VERSION_CODE / -PTHURAYA_VERSION_NAME so each Play upload increases.
+        versionCode project.hasProperty('THURAYA_VERSION_CODE') ? THURAYA_VERSION_CODE.toInteger() : 2
+        versionName project.hasProperty('THURAYA_VERSION_NAME') ? THURAYA_VERSION_NAME : "1.0.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

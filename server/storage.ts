@@ -129,3 +129,42 @@ export async function checkAttachmentStorage(): Promise<void> {
     throw new Error('Supabase private attachment bucket is missing or public');
   }
 }
+
+// Permanently removes stored attachment objects (status expiry, account deletion).
+export async function deletePrivateAttachments(keys: string[]): Promise<void> {
+  const valid = [...new Set(keys.filter((key) => isAttachmentKey(key)))];
+  if (valid.length === 0) return;
+  if (isLocalMode) {
+    for (const key of valid) {
+      try {
+        fs.rmSync(localFileFor(key), { force: true });
+      } catch {
+        // ignore missing files
+      }
+    }
+    return;
+  }
+  for (let i = 0; i < valid.length; i += 100) {
+    const { error } = await getStorageClient().storage.from(ATTACHMENTS_BUCKET).remove(valid.slice(i, i + 100));
+    if (error) throw new Error('Private attachment delete failed');
+  }
+}
+
+// Removes every object a user uploaded (all keys start with "<userId>/").
+export async function deleteUserAttachments(userId: string): Promise<void> {
+  if (!/^[A-Za-z0-9_-]+$/.test(userId)) return;
+  if (isLocalMode) {
+    const dir = path.resolve(LOCAL_UPLOAD_DIR, userId);
+    if (dir.startsWith(path.resolve(LOCAL_UPLOAD_DIR) + path.sep)) fs.rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  const bucket = getStorageClient().storage.from(ATTACHMENTS_BUCKET);
+  for (;;) {
+    const { data, error } = await bucket.list(userId, { limit: 100 });
+    if (error) throw new Error('Private attachment listing failed');
+    if (!data || data.length === 0) return;
+    const { error: removeError } = await bucket.remove(data.map((item) => `${userId}/${item.name}`));
+    if (removeError) throw new Error('Private attachment delete failed');
+    if (data.length < 100) return;
+  }
+}

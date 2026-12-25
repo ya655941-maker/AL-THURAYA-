@@ -152,7 +152,7 @@ export const db = {
     const requiredTables = [
       'users', 'otp_challenges', 'email_challenges', 'sessions', 'chats', 'chat_members',
       'messages', 'message_receipts', 'message_hidden_for', 'calls', 'statuses', 'status_views',
-      'blocks', 'reports', 'audit_logs', 'server_metrics',
+      'blocks', 'reports', 'audit_logs', 'server_metrics', 'push_tokens',
     ];
     const result = await pool!.query<{ table_name: string }>(
       `SELECT table_name

@@ -72,6 +72,10 @@ test('free local mode: health, auth, chat, websocket message, signed attachment'
     assert.equal(health.ok, true);
     assert.equal(health.database, 'local-sqlite');
     assert.equal(health.mode, 'free-local');
+    for (const p of ['/api/export/project.zip', '/al-thuraya-source-android.zip']) {
+      assert.equal((await fetch(`${BASE}${p}`)).status, 404, `${p} must be disabled in production`);
+    }
+    assert.equal((await fetch(`${BASE}/api/health`)).headers.get('x-powered-by'), null);
 
     const alice = await signup('+967770000001', 'أليس');
     const bob = await signup('+967770000002', 'بوب');

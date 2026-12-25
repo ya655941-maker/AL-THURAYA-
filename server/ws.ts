@@ -2,6 +2,7 @@ import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { db, hasSharedChat, isBlockedBetween } from './db.ts';
 import { generateId, generateToken, sha256Hex } from './crypto.ts';
+import { sendPushInBackground } from './push.ts';
 
 interface AuthedSocket extends WebSocket {
   userId?: string;
@@ -19,6 +20,23 @@ export interface RealtimeStreamClient {
 const userSockets = new Map<string, Set<AuthedSocket>>();
 const userStreams = new Map<string, Set<RealtimeStreamClient>>();
 const wsTickets = new Map<string, { userId: string; sessionId: string; expiresAt: number }>();
+// Ringing calls kept briefly so a callee who opens the app from a push
+// notification still receives the invite (single server instance).
+const RING_TIMEOUT_MS = 45_000;
+const pendingCalls = new Map<string, { calleeId: string; expiresAt: number; payload: Record<string, unknown>; ice: unknown[] }>();
+
+function replayPendingCalls(userId: string, send: (serialized: string) => void): void {
+  const now = Date.now();
+  for (const [callId, pending] of pendingCalls) {
+    if (pending.expiresAt <= now) {
+      pendingCalls.delete(callId);
+      continue;
+    }
+    if (pending.calleeId !== userId) continue;
+    send(JSON.stringify({ event: 'call:incoming', payload: pending.payload }));
+    for (const ice of pending.ice) send(JSON.stringify({ event: 'call:ice', payload: ice }));
+  }
+}
 
 export function issueWsTicket(userId: string, sessionId: string): string {
   const ticket = generateToken();
@@ -186,6 +204,7 @@ export async function registerRealtimeStream(client: RealtimeStreamClient): Prom
 
   await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), client.userId);
   await broadcastPresence(client.userId, true);
+  replayPendingCalls(client.userId, (serialized) => client.send(serialized));
 
   let cleaned = false;
   return () => {
@@ -288,7 +307,7 @@ async function processRealtimeEvent(
       .get(userId) as { id: string; display_name: string; avatar_url: string } | undefined;
 
     broadcastToUser(userId, 'call:created', { callId, calleeId, callType, startedAt });
-    broadcastToUser(calleeId, 'call:incoming', {
+    const incomingPayload = {
       callId,
       callerId: userId,
       callerName: caller?.display_name || 'User',
@@ -296,7 +315,20 @@ async function processRealtimeEvent(
       callType,
       chatId,
       offer: payload.offer,
-    });
+    };
+    pendingCalls.set(callId, { calleeId, expiresAt: startedAt + RING_TIMEOUT_MS, payload: incomingPayload, ice: [] });
+    broadcastToUser(calleeId, 'call:incoming', incomingPayload);
+    if (!hasLiveConnection(calleeId)) {
+      const prefs = await db.prepare('SELECT notif_calls FROM users WHERE id = ?').get(calleeId) as { notif_calls: number } | undefined;
+      if (!prefs || Number(prefs.notif_calls) === 1) {
+        sendPushInBackground(calleeId, {
+          title: caller?.display_name || 'الثريا',
+          body: callType === 'video' ? '📹 مكالمة فيديو واردة' : '📞 مكالمة صوتية واردة',
+          channel: 'calls',
+          data: { type: 'call', callId, callerId: userId, callType, chatId: chatId || '' },
+        });
+      }
+    }
     return;
   }
 
@@ -322,6 +354,9 @@ async function processRealtimeEvent(
     const expectedPeerId = call.caller_id === userId ? call.callee_id : call.caller_id;
     if (targetUserId !== expectedPeerId || await isBlockedBetween(userId, expectedPeerId)) return;
 
+    if (event === 'call:accept' || event === 'call:decline' || event === 'call:end') {
+      pendingCalls.delete(callId);
+    }
     if (event === 'call:accept') {
       await db.prepare("UPDATE calls SET status = 'active' WHERE id = ?").run(callId);
     } else if (event === 'call:decline') {
@@ -338,7 +373,12 @@ async function processRealtimeEvent(
       );
     }
 
-    broadcastToUser(expectedPeerId, event, { ...payload, fromUserId: userId });
+    const relayed = { ...payload, fromUserId: userId };
+    const pending = pendingCalls.get(callId);
+    if (event === 'call:ice' && pending && pending.calleeId === expectedPeerId && !hasLiveConnection(expectedPeerId) && pending.ice.length < 50) {
+      pending.ice.push(relayed);
+    }
+    broadcastToUser(expectedPeerId, event, relayed);
   }
 }
 
@@ -377,6 +417,9 @@ export function setupWebSocketServer(server: HttpServer): void {
     const now = Date.now();
     await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, userId);
     await broadcastPresence(userId, true);
+    replayPendingCalls(userId, (serialized) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(serialized);
+    });
 
     ws.on('pong', () => {
       ws.isAlive = true;

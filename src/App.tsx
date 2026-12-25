@@ -24,6 +24,7 @@ import { StatusView } from './components/StatusView';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { t } from './i18n/translations';
 import { signOutGoogleSafely } from './lib/firebase';
+import { initNativePush, unregisterNativePush } from './lib/push';
 import type { ChatMessage, ChatSummary, Language, PeerUser, ThemeMode, TwoFaMethods, UserProfile } from './types';
 import { apiRequest, resolveApiUrl, resolveWsOrigin, setAuthToken } from './utils/api';
 import { ensureUserE2EEKeypair } from './utils/e2ee';
@@ -157,6 +158,19 @@ export default function App() {
       // ignore transient error
     }
   }, []);
+
+  // Register this device for FCM push (Android app only) once signed in.
+  useEffect(() => {
+    if (!user || requires2FA) return;
+    void initNativePush((target) => {
+      if (target.chatId) {
+        setActiveTab('chats');
+        setActiveChatId(target.chatId);
+      } else if (target.type === 'call') {
+        setActiveTab('calls');
+      }
+    });
+  }, [user?.id, requires2FA]);
 
   // Ensure E2EE keys + load chats when authenticated
   useEffect(() => {
@@ -437,6 +451,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    await unregisterNativePush();
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await signOutGoogleSafely().catch(() => {});
     setAuthToken(null);
@@ -639,7 +654,7 @@ export default function App() {
       </nav>
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-w-0 min-h-0 pb-16 md:pb-0">
+      <main className={`flex-1 flex flex-col min-w-0 min-h-0 md:pb-0 ${activeTab === 'chats' && activeChatId ? 'pb-0' : 'pb-16'}`}>
         {activeTab === 'chats' && (
           <ChatWorkspace
             lang={lang}

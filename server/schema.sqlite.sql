@@ -213,3 +213,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id, created_at
 CREATE INDEX IF NOT EXISTS idx_statuses_user_expiry ON statuses(user_id, expires_at DESC);
 CREATE INDEX IF NOT EXISTS idx_status_views_status ON status_views(status_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS push_tokens (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL DEFAULT 'android',
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_push_tokens_user ON push_tokens(user_id);

@@ -18,7 +18,9 @@ import {
   ensureLocalSessionSecret,
   isLocalMode,
 } from './server/db.ts';
-import { checkAttachmentStorage, LOCAL_UPLOAD_DIR, signAttachmentIfStored, uploadPrivateAttachment, verifyLocalAttachmentUrl } from './server/storage.ts';
+import { checkAttachmentStorage, deletePrivateAttachments, deleteUserAttachments, LOCAL_UPLOAD_DIR, signAttachmentIfStored, uploadPrivateAttachment, verifyLocalAttachmentUrl } from './server/storage.ts';
+import { isPushConfigured, registerPushToken, sendPushInBackground, unregisterPushToken } from './server/push.ts';
+import { buildIceServers } from './server/ice.ts';
 import { ownedAttachmentKey } from './server/storage-paths.ts';
 import {
   buildOtpAuthUri,
@@ -390,6 +392,17 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)');
+    if (process.env.NODE_ENV === 'production' && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
 
   // Allow Capacitor / AppMama / Android WebView origins and same-origin requests
   const ALLOWED_NATIVE_ORIGINS = new Set([
@@ -655,7 +668,8 @@ async function startServer() {
       isNewUser = true;
       const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
       const adminPhoneEnv = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE) : null;
-      const role = Number(totalUsersRow.cnt) === 0 || (adminPhoneEnv && adminPhoneEnv === phone) ? 'admin' : 'user';
+      // When ADMIN_PHONE is configured only that number becomes admin; otherwise the very first account does.
+      const role = adminPhoneEnv ? (adminPhoneEnv === phone ? 'admin' : 'user') : (Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user');
       const userId = generateId('usr');
       const fallbackName = displayNameInput || `مستخدم ${phone.slice(-4)}`;
 
@@ -743,7 +757,7 @@ async function startServer() {
       if (!user) {
         isNewUser = true;
         const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-        const role = Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user';
+        const role = !process.env.ADMIN_PHONE && Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user';
         const userId = generateId('usr');
         const placeholderPhone = `google:${verified.canonicalUid}`;
         const fallbackName = (
@@ -1860,6 +1874,12 @@ async function startServer() {
     const sessions = await db.prepare('SELECT id FROM sessions WHERE user_id = ?').all(auth.userId) as Array<{ id: string }>;
     for (const s of sessions) disconnectSessionSockets(s.id);
     await db.prepare('DELETE FROM users WHERE id = ?').run(auth.userId);
+    try {
+      await deleteUserAttachments(auth.userId);
+    } catch {
+      console.warn('Account attachment cleanup failed; will need manual removal');
+    }
+    await logAudit(null, 'account_deleted', '', req.ip || '');
     clearSessionCookie(res, req);
     res.json({ ok: true });
   }));
@@ -2213,6 +2233,8 @@ async function startServer() {
     const chatId = String(req.params.chatId);
     const userId = req.auth!.userId;
     const q = String(req.query.q || '').trim();
+    const beforeRaw = Number(req.query.before);
+    const beforeTs = Number.isFinite(beforeRaw) && beforeRaw > 0 ? beforeRaw : Number.MAX_SAFE_INTEGER;
 
     const member = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
     if (!member) {
@@ -2229,18 +2251,22 @@ async function startServer() {
                AND m.deleted_for_all = 0
                AND m.id NOT IN (SELECT message_id FROM message_hidden_for WHERE user_id = ?)
                AND (m.content ILIKE ? OR m.media_name ILIKE ? OR m.location_label ILIKE ?)
-             ORDER BY m.created_at ASC LIMIT 300`
+               AND m.created_at < ?
+             ORDER BY m.created_at DESC LIMIT 300`
           )
-          .all(chatId, userId, `%${q}%`, `%${q}%`, `%${q}%`)
+          .all(chatId, userId, `%${q}%`, `%${q}%`, `%${q}%`, beforeTs)
       : await db
           .prepare(
             `SELECT m.*, u.display_name AS sender_name, u.avatar_url AS sender_avatar
              FROM messages m JOIN users u ON u.id = m.sender_id
              WHERE m.chat_id = ?
                AND m.id NOT IN (SELECT message_id FROM message_hidden_for WHERE user_id = ?)
-             ORDER BY m.created_at ASC LIMIT 300`
+               AND m.created_at < ?
+             ORDER BY m.created_at DESC LIMIT 300`
           )
-          .all(chatId, userId);
+          .all(chatId, userId, beforeTs);
+    // Newest 300 (or the 300 before ?before=<ms>), returned oldest-first.
+    rows.reverse();
 
     const formattedMessages = await Promise.all(rows.map((r) => formatMessageRow(r, userId)));
     res.json({ messages: formattedMessages });
@@ -2255,7 +2281,7 @@ async function startServer() {
       return;
     }
 
-    const chat = await db.prepare('SELECT type FROM chats WHERE id = ?').get(chatId) as { type: string } | undefined;
+    const chat = await db.prepare('SELECT type, title FROM chats WHERE id = ?').get(chatId) as { type: string; title: string } | undefined;
     const members = await db
       .prepare('SELECT user_id FROM chat_members WHERE chat_id = ?')
       .all(chatId) as Array<{ user_id: string }>;
@@ -2349,6 +2375,9 @@ async function startServer() {
         }
       }
       broadcastToUser(m.user_id, 'message:new', await formatMessageRow(inserted, m.user_id));
+      if (m.user_id !== userId && !onlineIds.has(m.user_id)) {
+        void notifyNewMessage(m.user_id, userId, chatId, chat?.type === 'group' ? String(chat?.title || '') : '', msgId, type);
+      }
     }
 
     const formatted = await formatMessageRow(inserted, userId);
@@ -2467,6 +2496,134 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 7. FILE & MEDIA UPLOADS
   // ------------------------------------------------------------------
+  // ------------------------------------------------------------------
+  // PUSH NOTIFICATIONS (FCM), CALL RELAY (TURN) AND STATUS REPLIES
+  // ------------------------------------------------------------------
+  const PUSH_TYPE_LABEL: Record<string, string> = {
+    image: '📷 صورة', video: '🎬 فيديو', audio: '🎤 رسالة صوتية', file: '📎 ملف', location: '📍 موقع',
+  };
+
+  async function notifyNewMessage(recipientId: string, senderId: string, chatId: string, groupTitle: string, messageId: string, type: string) {
+    try {
+      const prefs = await db
+        .prepare(
+          `SELECT u.notif_messages, cm.muted_until FROM users u
+           JOIN chat_members cm ON cm.user_id = u.id AND cm.chat_id = ?
+           WHERE u.id = ?`
+        )
+        .get(chatId, recipientId) as { notif_messages: number; muted_until: number } | undefined;
+      if (!prefs || Number(prefs.notif_messages) !== 1 || Number(prefs.muted_until) > Date.now()) return;
+      const sender = await db.prepare('SELECT display_name FROM users WHERE id = ?').get(senderId) as { display_name: string } | undefined;
+      const senderName = sender?.display_name || 'الثريا';
+      // Message text is never placed in the push payload: it passes through Google's
+      // servers and may be end-to-end encrypted. Only the kind of message is shown.
+      const body = PUSH_TYPE_LABEL[type] || 'رسالة جديدة';
+      sendPushInBackground(recipientId, {
+        title: groupTitle ? `${groupTitle} · ${senderName}` : senderName,
+        body,
+        channel: 'messages',
+        data: { type: 'message', chatId, messageId },
+      });
+    } catch {
+      console.warn('Message push preparation failed');
+    }
+  }
+
+  app.post('/api/push/register', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const token = String(req.body?.token || '').trim();
+    const platform = ['android', 'web'].includes(String(req.body?.platform)) ? String(req.body.platform) : 'android';
+    if (!/^[A-Za-z0-9:_\-.]{20,4096}$/.test(token)) {
+      res.status(400).json({ error: 'INVALID_TOKEN' });
+      return;
+    }
+    await registerPushToken(req.auth!.userId, token, platform);
+    res.json({ ok: true, pushEnabled: isPushConfigured() });
+  }));
+
+  app.post('/api/push/unregister', asyncHandler(requireAnySession), asyncHandler(async (req: Request, res: Response) => {
+    const token = String(req.body?.token || '').trim();
+    if (token) await unregisterPushToken(req.auth!.userId, token);
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/rtc/ice-servers', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    res.json({ iceServers: await buildIceServers(req.auth!.userId) });
+  }));
+
+  // Reply to a status privately: delivered as a direct message to its owner.
+  app.post('/api/statuses/:id/reply', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const statusId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const text = String(req.body?.content || '').trim().slice(0, 2000);
+    if (!text) {
+      res.status(400).json({ error: 'EMPTY_REPLY' });
+      return;
+    }
+    const status = await db
+      .prepare('SELECT id, user_id, type, content, privacy, allowed_ids_json, expires_at FROM statuses WHERE id = ?')
+      .get(statusId) as
+      | { id: string; user_id: string; type: string; content: string; privacy: string; allowed_ids_json: string; expires_at: number }
+      | undefined;
+    if (!status || Number(status.expires_at) <= Date.now() || status.user_id === userId) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    if (await isBlockedBetween(userId, status.user_id)) {
+      res.status(403).json({ error: 'BLOCKED' });
+      return;
+    }
+    let permitted = status.privacy === 'everyone';
+    if (status.privacy === 'contacts') permitted = await hasSharedChat(userId, status.user_id);
+    if (status.privacy === 'only') {
+      try {
+        permitted = (JSON.parse(String(status.allowed_ids_json || '[]')) as string[]).includes(userId);
+      } catch {
+        permitted = false;
+      }
+    }
+    if (!permitted) {
+      res.status(403).json({ error: 'FORBIDDEN' });
+      return;
+    }
+
+    const existing = await db
+      .prepare(
+        `SELECT c.id FROM chats c
+         JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
+         JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
+         WHERE c.type = 'direct' LIMIT 1`
+      )
+      .get(userId, status.user_id) as { id: string } | undefined;
+    const now = Date.now();
+    let chatId = existing?.id;
+    if (!chatId) {
+      chatId = generateId('cht');
+      await db.transaction(async (client) => {
+        await prepareTransaction(client, `INSERT INTO chats (id, type, title, avatar_url, created_by, created_at) VALUES (?, 'direct', '', '', ?, ?)`).run(chatId, userId, now);
+        await prepareTransaction(client, `INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)`).run(chatId, userId, now);
+        await prepareTransaction(client, `INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)`).run(chatId, status.user_id, now);
+      });
+      broadcastToUser(userId, 'chat:created', { chatId });
+      broadcastToUser(status.user_id, 'chat:created', { chatId });
+    }
+    const quote = status.type === 'text' ? status.content.slice(0, 80) : status.type === 'image' ? '📷' : '🎬';
+    const content = `↩️ ردّ على حالتك «${quote}»\n${text}`;
+    const msgId = generateId('msg');
+    await db.prepare(
+      `INSERT INTO messages (id, chat_id, sender_id, type, content, is_encrypted, created_at) VALUES (?, ?, ?, 'text', ?, 0, ?)`
+    ).run(msgId, chatId, userId, content, now);
+    const inserted = requireDatabaseRow(await db
+      .prepare(`SELECT m.*, u.display_name AS sender_name, u.avatar_url AS sender_avatar FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`)
+      .get(msgId));
+    for (const memberId of [userId, status.user_id]) {
+      broadcastToUser(memberId, 'message:new', await formatMessageRow(inserted, memberId));
+    }
+    if (!new Set(getOnlineUserIds()).has(status.user_id)) {
+      void notifyNewMessage(status.user_id, userId, chatId, '', msgId, 'text');
+    }
+    res.json({ ok: true, chatId, messageId: msgId });
+  }));
+
   app.post('/api/upload', asyncHandler(requireVerifiedAuth), upload.single('file'), asyncHandler(async (req: Request, res: Response) => {
     if (!req.file) {
       res.status(400).json({ error: 'NO_FILE' });
@@ -2782,6 +2939,7 @@ async function startServer() {
         '.aistudio',
         'coverage',
         'debug.keystore',
+        'google-services.json',
       ]);
 
       const walk = (dir: string, relBase: string) => {
@@ -2790,6 +2948,7 @@ async function startServer() {
           if (EXCLUDE.has(entry.name)) continue;
           if (entry.name.startsWith('.env') && entry.name !== '.env.example') continue;
           if (!relBase && entry.name.endsWith('.zip')) continue;
+          if (/\.(jks|keystore|p12|pem|key|db|sqlite)$/i.test(entry.name)) continue;
           const fullPath = path.join(dir, entry.name);
           const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
           if (entry.isDirectory()) {
@@ -2835,8 +2994,17 @@ async function startServer() {
     }
   };
 
-  app.get('/api/export/project.zip', asyncHandler(handleExportProjectZip));
-  app.get('/al-thuraya-source-android.zip', asyncHandler(handleExportProjectZip));
+  // Source export is an admin tool. In production it is off unless explicitly enabled,
+  // so a public messenger never serves its own code and Android config to anyone.
+  const sourceExportGate = (req: Request, res: Response, next: NextFunction) => {
+    if (process.env.NODE_ENV === 'production' && process.env.THURAYA_ENABLE_SOURCE_EXPORT !== 'true') {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    next();
+  };
+  app.get('/api/export/project.zip', sourceExportGate, asyncHandler(requireAdmin), asyncHandler(handleExportProjectZip));
+  app.get('/al-thuraya-source-android.zip', sourceExportGate, asyncHandler(requireAdmin), asyncHandler(handleExportProjectZip));
 
   const handleExportHtmlZip = async (_req: Request, res: Response) => {
     try {
@@ -2989,6 +3157,25 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 12. VITE DEV MIDDLEWARE OR PRODUCTION STATIC SERVING
   // ------------------------------------------------------------------
+  // Public pages linked from the Google Play listing (privacy policy + account deletion).
+  const PUBLIC_PAGES: Record<string, string> = { '/privacy.html': 'privacy.html', '/privacy': 'privacy.html', '/delete-account.html': 'delete-account.html', '/delete-account': 'delete-account.html' };
+  const escapeHtml = (v: string) => v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+  const pageCache = new Map<string, string>();
+  for (const [route, file] of Object.entries(PUBLIC_PAGES)) {
+    app.get(route, (_req, res) => {
+      let html = pageCache.get(file);
+      if (!html) {
+        const supportEmail = escapeHtml(String(process.env.SUPPORT_EMAIL || '').trim() || 'support email not configured');
+        html = fs.readFileSync(path.resolve(process.cwd(), 'server', 'pages', file), 'utf8')
+          .replaceAll('{{SUPPORT_EMAIL}}', supportEmail)
+          .replaceAll('{{UPDATED}}', '2026-12-25');
+        pageCache.set(file, html);
+      }
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.type('html').send(html);
+    });
+  }
+
   const server = http.createServer(app);
   setupWebSocketServer(server);
 
@@ -3014,10 +3201,25 @@ async function startServer() {
   const purgeExpiredStatuses = async () => {
     try {
       const now = Date.now();
+      const expiredMedia = await db
+        .prepare(
+          `SELECT s.media_url FROM statuses s
+           WHERE s.expires_at <= ? AND s.media_url != ''
+             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.media_url = s.media_url)`
+        )
+        .all(now) as Array<{ media_url: string }>;
+      await deletePrivateAttachments(expiredMedia.map((row) => row.media_url));
       await db.prepare('DELETE FROM status_views WHERE status_id IN (SELECT id FROM statuses WHERE expires_at <= ?)').run(now);
       await db.prepare('DELETE FROM statuses WHERE expires_at <= ?').run(now);
+      // Data retention (also stated in the privacy policy).
+      const DAY = 24 * 60 * 60 * 1000;
+      await db.prepare('DELETE FROM otp_challenges WHERE created_at <= ?').run(now - DAY);
+      await db.prepare('DELETE FROM email_challenges WHERE created_at <= ?').run(now - DAY);
+      await db.prepare('DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at <= ?').run(now - 30 * DAY);
+      await db.prepare('DELETE FROM server_metrics WHERE created_at <= ?').run(now - 14 * DAY);
+      await db.prepare('DELETE FROM audit_logs WHERE created_at <= ?').run(now - 90 * DAY);
     } catch {
-      console.warn('Expired status cleanup failed');
+      console.warn('Scheduled cleanup failed');
     }
   };
   void purgeExpiredStatuses();
