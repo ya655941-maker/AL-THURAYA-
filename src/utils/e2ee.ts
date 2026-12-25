@@ -114,7 +114,10 @@ export async function decryptDirectMessage(
       ct?: string;
     };
     if (!env.iv || !env.ct) return envelopeStr;
-    const keySource = fallbackPeerPublicKeyJwk || env.senderPub;
+
+    // The sender's public key is bound to this ciphertext envelope. Prefer it over
+    // the peer's current profile key, which may have rotated since this message was sent.
+    const keySource = env.senderPub || fallbackPeerPublicKeyJwk;
     if (!keySource) return '🔒 [رسالة مشفرة]';
 
     const aesKey = await deriveSharedAesKey(myUserId, keySource);
