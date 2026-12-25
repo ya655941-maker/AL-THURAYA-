@@ -1,4 +1,10 @@
-import { isLocalMode } from '../db.ts';
+// Sandbox codes are returned to the caller only outside production, or when the
+// owner explicitly opts in for a closed test server. Returning the code in
+// production lets anyone sign in as any phone number, so it is off by default.
+function sandboxCodesAllowed(): boolean {
+  if (process.env.NODE_ENV !== 'production') return true;
+  return process.env.THURAYA_ALLOW_SANDBOX_OTP?.trim().toLowerCase() === 'true';
+}
 
 export interface DeliveryResult {
   mode: 'twilio' | 'resend' | 'sandbox';
@@ -34,10 +40,9 @@ export async function sendSmsOtp(phone: string, code: string): Promise<DeliveryR
     return { mode: 'twilio', channel: 'sms', delivered: true };
   }
 
-  // The free self-contained mode has no SMS account; it returns a verification
-  // challenge code to the caller instead of pretending an SMS was delivered.
-  // Supabase/production deployments still require real Twilio credentials.
-  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
+  // Without an SMS provider the code is returned to the caller only when
+  // sandboxCodesAllowed(); production servers need real Twilio credentials.
+  if (!sandboxCodesAllowed()) {
     throw new Error('خدمة إرسال SMS غير مهيأة. اضبط TWILIO_ACCOUNT_SID وTWILIO_AUTH_TOKEN وTWILIO_PHONE_NUMBER قبل تشغيل تسجيل الهاتف في الإنتاج.');
   }
   return {
@@ -77,7 +82,7 @@ export async function sendVoiceOtp(phone: string, code: string): Promise<Deliver
     return { mode: 'twilio', channel: 'voice', delivered: true };
   }
 
-  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
+  if (!sandboxCodesAllowed()) {
     throw new Error('خدمة المكالمة الصوتية غير مهيأة. اضبط بيانات Twilio قبل تشغيل التحقق الصوتي في الإنتاج.');
   }
   return {
@@ -118,7 +123,7 @@ export async function sendRecoveryEmail(email: string, code: string, purpose: st
     return { mode: 'resend', channel: 'email', delivered: true };
   }
 
-  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
+  if (!sandboxCodesAllowed()) {
     throw new Error('خدمة البريد غير مهيأة. اضبط RESEND_API_KEY وEMAIL_FROM قبل تشغيل استعادة الحساب في الإنتاج.');
   }
   return {

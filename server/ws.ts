@@ -1,6 +1,6 @@
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db, isBlockedBetween } from './db.ts';
+import { db, hasSharedChat, isBlockedBetween } from './db.ts';
 import { generateId, generateToken, sha256Hex } from './crypto.ts';
 
 interface AuthedSocket extends WebSocket {
@@ -271,6 +271,9 @@ async function processRealtimeEvent(
       const callerMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
       const calleeMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, calleeId);
       if (!callerMember || !calleeMember) return;
+    } else if (!await hasSharedChat(userId, calleeId)) {
+      // Calls without a chat are allowed only between users who already share a chat.
+      return;
     }
 
     const callId = generateId('call');

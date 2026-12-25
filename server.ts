@@ -3010,6 +3010,19 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
+  // Remove statuses (and their view records) once their 24 hours have passed.
+  const purgeExpiredStatuses = async () => {
+    try {
+      const now = Date.now();
+      await db.prepare('DELETE FROM status_views WHERE status_id IN (SELECT id FROM statuses WHERE expires_at <= ?)').run(now);
+      await db.prepare('DELETE FROM statuses WHERE expires_at <= ?').run(now);
+    } catch {
+      console.warn('Expired status cleanup failed');
+    }
+  };
+  void purgeExpiredStatuses();
+  setInterval(() => { void purgeExpiredStatuses(); }, 60 * 60 * 1000).unref();
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[AL THURAYA] Server listening on http://0.0.0.0:${PORT}`);
   });

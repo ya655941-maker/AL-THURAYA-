@@ -55,6 +55,7 @@ test('free local mode: health, auth, chat, websocket message, signed attachment'
       PORT: String(PORT),
       DATA_DIR: dataDir,
       NODE_ENV: 'production',
+      THURAYA_ALLOW_SANDBOX_OTP: 'true',
       DATABASE_URL: '',
       SUPABASE_URL: '',
       SUPABASE_SERVICE_ROLE_KEY: '',
