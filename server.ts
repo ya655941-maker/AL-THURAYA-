@@ -40,11 +40,14 @@ import {
 import { sendRecoveryEmail, sendSmsOtp, sendVoiceOtp } from './server/services/delivery.ts';
 import { GoogleAuthVerifyError, verifyGoogleOrFirebaseIdToken } from './server/googleAuth.ts';
 import {
+  authenticateRealtimeRequest,
   broadcastToUser,
   disconnectSessionSockets,
+  dispatchRealtimeEvent,
   getActiveConnectionsCount,
   getOnlineUserIds,
   issueWsTicket,
+  registerRealtimeStream,
   setupWebSocketServer,
 } from './server/ws.ts';
 
@@ -1548,6 +1551,69 @@ async function startServer() {
   app.post('/api/ws-ticket', asyncHandler(requireVerifiedAuth), asyncHandler((req: Request, res: Response) => {
     const ticket = issueWsTicket(req.auth!.userId, req.auth!.sessionId);
     res.json({ ticket });
+  }));
+
+  // Realtime fallback for hosting proxies that do not forward WebSocket upgrades:
+  // long-lived Server-Sent Events stream + HTTP event endpoint sharing the same
+  // authorization and delivery logic as /ws.
+  app.get('/api/realtime/stream', asyncHandler(async (req: Request, res: Response) => {
+    const auth = await authenticateRealtimeRequest(req);
+    if (!auth) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'جلسة غير صالحة للاتصال الفوري' });
+      return;
+    }
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    let closed = false;
+    const send = (serialized: string) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${serialized}\n\n`);
+    };
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) res.write(': ping\n\n');
+    }, 15_000);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    };
+    const cleanup = await registerRealtimeStream({
+      userId: auth.userId,
+      sessionId: auth.sessionId,
+      send,
+      close,
+    });
+    if (res.writableEnded) {
+      cleanup();
+      return;
+    }
+    res.on('close', () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      cleanup();
+    });
+  }));
+
+  app.post('/api/realtime/event', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const event = typeof req.body?.event === 'string' ? req.body.event.trim() : '';
+    if (!event) {
+      res.status(400).json({ error: 'INVALID_EVENT', message: 'نوع الحدث مطلوب' });
+      return;
+    }
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object' && !Array.isArray(req.body.payload)
+        ? (req.body.payload as Record<string, unknown>)
+        : {};
+    await dispatchRealtimeEvent(req.auth!.userId, event, payload);
+    res.json({ ok: true });
   }));
 
   app.get('/api/sessions', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
