@@ -16,6 +16,11 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
+  "overrides": {
+    "workbox-build": {
+      "glob": "14.0.2"
+    }
+  },
   "dependencies": {
     "@capacitor/android": "^8.6.3",
     "@capacitor/cli": "^8.6.3",
