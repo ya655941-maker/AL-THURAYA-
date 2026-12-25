@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import initSqlJs, { type Database, type SqlJsStatic, type SqlValue } from 'sql.js';
+import { fileURLToPath } from 'node:url';
+import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 
 const require = createRequire(import.meta.url);
-const schemaPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'schema.sqlite.sql');
+const schemaPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'schema.sqlite.sql');
 const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
 
 export const DATA_DIR = process.env.DATA_DIR
@@ -18,17 +19,20 @@ export type SqliteStatement = {
   run: (...params: unknown[]) => Promise<{ changes: number; lastInsertRowid: null }>;
 };
 
-let sqlPromise: Promise<SqlJsStatic> | null = null;
+type LocalClient = {
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number }>;
+};
+
 let databasePromise: Promise<Database> | null = null;
 let activeDatabase: Database | null = null;
-// Serializes all statement execution and transactions so sql.js (synchronous,
-// in-process) behaves like a single consistent pooled connection.
+// Serializes statement execution and transactions because sql.js is an
+// in-process synchronous engine that must behave like one pooled connection.
 let queue: Promise<unknown> = Promise.resolve();
 
 function withLock<T>(task: () => Promise<T> | T): Promise<T> {
-  const next = queue.then(task, task);
-  queue = next.then(() => undefined, () => undefined);
-  return next as Promise<T>;
+  const run = queue.then(task, task);
+  queue = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 function normalizeParams(params: unknown[]): SqlValue[] {
@@ -44,23 +48,21 @@ function persist(): void {
   if (!activeDatabase) return;
   try {
     fs.mkdirSync(path.dirname(LOCAL_DB_PATH), { recursive: true });
-    const data = activeDatabase.export();
     const tmp = `${LOCAL_DB_PATH}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, Buffer.from(data));
+    fs.writeFileSync(tmp, Buffer.from(activeDatabase.export()));
     fs.renameSync(tmp, LOCAL_DB_PATH);
   } catch (error) {
     console.error('Local database persist failed:', error instanceof Error ? error.message : 'unknown error');
   }
 }
 
-function statementOn(database: Database, sql: string, onRun?: () => void): SqliteStatement {
+function directStatement(database: Database, sql: string, isWrite: boolean): SqliteStatement {
   return {
     async get<T = Record<string, unknown>>(...params: unknown[]): Promise<T | undefined> {
       const statement = database.prepare(sql);
       try {
         statement.bind(normalizeParams(params) as never);
-        if (!statement.step()) return undefined;
-        return statement.getAsObject() as T;
+        return statement.step() ? (statement.getAsObject() as T) : undefined;
       } finally {
         statement.free();
       }
@@ -84,21 +86,24 @@ function statementOn(database: Database, sql: string, onRun?: () => void): Sqlit
       } finally {
         statement.free();
       }
-      onRun?.();
+      if (isWrite) database.run('COMMIT; BEGIN IMMEDIATE');
       return { changes: database.getRowsModified(), lastInsertRowid: null };
     },
   };
 }
 
 function isWriteSql(sql: string): boolean {
-  return /^\s*(insert|update|delete|replace|create|drop|alter|begin|commit|rollback)/i.test(sql);
+  return /^\s*(insert|update|delete|replace)/i.test(sql);
+}
+
+function isRowSql(sql: string): boolean {
+  return /^\s*(select|with|pragma)/i.test(sql);
 }
 
 async function ensureDatabase(): Promise<Database> {
   if (!databasePromise) {
     databasePromise = (async () => {
-      sqlPromise ??= initSqlJs({ locateFile: () => wasmPath });
-      const SQL = await sqlPromise;
+      const SQL = await initSqlJs({ locateFile: () => wasmPath });
       fs.mkdirSync(path.dirname(LOCAL_DB_PATH), { recursive: true });
       const database = fs.existsSync(LOCAL_DB_PATH) && fs.statSync(LOCAL_DB_PATH).size > 0
         ? new SQL.Database(fs.readFileSync(LOCAL_DB_PATH))
@@ -116,51 +121,56 @@ async function ensureDatabase(): Promise<Database> {
   return databasePromise;
 }
 
+// Every standalone write uses an explicit transaction so the exported file is
+// written only after a committed mutation, without leaving a savepoint open.
+async function runInAutoTransaction(sql: string, params: unknown[]): Promise<{ changes: number; lastInsertRowid: null }> {
+  return withLock(async () => {
+    const database = await ensureDatabase();
+    database.run('BEGIN IMMEDIATE');
+    try {
+      const result = await directStatement(database, sql, false).run(...params);
+      database.run('COMMIT');
+      persist();
+      return result;
+    } catch (error) {
+      database.run('ROLLBACK');
+      throw error;
+    }
+  });
+}
+
 export const localDb = {
   prepare(sql: string): SqliteStatement {
-    const isWrite = isWriteSql(sql);
+    const write = isWriteSql(sql);
     return {
       get: <T = Record<string, unknown>>(...params: unknown[]) =>
-        withLock(async () => statementOn(await ensureDatabase(), sql).get<T>(...params)),
+        withLock(async () => directStatement(await ensureDatabase(), sql, false).get<T>(...params)),
       all: <T = Record<string, unknown>>(...params: unknown[]) =>
-        withLock(async () => statementOn(await ensureDatabase(), sql).all<T>(...params)),
-      run: (...params: unknown[]) =>
-        withLock(async () => {
-          const database = await ensureDatabase();
-          const result = await statementOn(database, sql, isWrite ? persist : undefined).run(...params);
-          return result;
-        }),
+        withLock(async () => directStatement(await ensureDatabase(), sql, false).all<T>(...params)),
+      run: (...params: unknown[]) => {
+        if (write) return runInAutoTransaction(sql, params);
+        return withLock(async () => directStatement(await ensureDatabase(), sql, false).run(...params));
+      },
     };
   },
   async query(sql: string, params: unknown[] = []) {
     return withLock(async () => {
       const database = await ensureDatabase();
-      const rows = await statementOn(database, sql).all(sql.toLowerCase().includes('returning') ? ...params : ...params);
-      return { rows, rowCount: rows.length };
+      if (isRowSql(sql)) {
+        const rows = await directStatement(database, sql, false).all(sql, ...params);
+        return { rows, rowCount: rows.length };
+      }
+      return executeClientQuery(database, sql, params);
     });
   },
-  async transaction<T>(callback: (client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>): Promise<T> {
+  async transaction<T>(callback: (client: LocalClient) => Promise<T>): Promise<T> {
     return withLock(async () => {
       const database = await ensureDatabase();
       database.run('BEGIN IMMEDIATE');
-      const client = {
-        async query(sql: string, params: unknown[] = []) {
-          if (sql.trim().endsWith(';') === false && /^\s*(insert|update|delete)/i.test(sql)) {
-            const statement = database.prepare(sql);
-            try {
-              statement.bind(normalizeParams(params) as never);
-              statement.step();
-            } finally {
-              statement.free();
-            }
-            return { rows: [], rowCount: database.getRowsModified() };
-          }
-          const result = database.exec(sql);
-          return { rows: result[0]?.values ?? [], rowCount: database.getRowsModified() };
-        },
-      };
       try {
-        const result = await callback(client);
+        const result = await callback({
+          query: (sql, params = []) => executeClientQuery(database, sql, params),
+        });
         database.run('COMMIT');
         persist();
         return result;
@@ -176,8 +186,8 @@ export const localDb = {
       'messages', 'message_receipts', 'message_hidden_for', 'calls', 'statuses', 'status_views',
       'blocks', 'reports', 'audit_logs', 'server_metrics',
     ];
-    const rows = await this.query(`SELECT name FROM sqlite_master WHERE type = 'table'`);
-    const actualTables = new Set(rows.rows.map((row) => String((row as { name?: unknown }).name || '')));
+    const rows = await localDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>();
+    const actualTables = new Set(rows.map((row) => String(row.name || '')));
     const missingTables = requiredTables.filter((table) => !actualTables.has(table));
     if (missingTables.length > 0) {
       throw new Error(`Local database schema is missing tables: ${missingTables.join(', ')}`);
@@ -192,11 +202,24 @@ export const localDb = {
   },
 };
 
-export function prepareLocalTransaction(
-  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number }> },
-  sql: string
-): SqliteStatement {
-  // Transaction callbacks only use INSERT/DELETE/SELECT statements generated by restore/chat creation.
+async function executeClientQuery(
+  database: Database,
+  sql: string,
+  params: unknown[]
+): Promise<{ rows: unknown[]; rowCount: number }> {
+  if (isRowSql(sql)) {
+    const rows = await directStatement(database, sql, false).all(sql, ...params);
+    return { rows, rowCount: rows.length };
+  }
+  if (isWriteSql(sql)) {
+    const result = await directStatement(database, sql, false).run(...params);
+    return { rows: [], rowCount: result.changes };
+  }
+  database.run(sql);
+  return { rows: [], rowCount: database.getRowsModified() };
+}
+
+export function prepareLocalTransaction(client: LocalClient, sql: string): SqliteStatement {
   return {
     async get<T = Record<string, unknown>>(...params: unknown[]): Promise<T | undefined> {
       const result = await client.query(sql, params);
