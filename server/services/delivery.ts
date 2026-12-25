@@ -1,3 +1,5 @@
+import { isLocalMode } from '../db.ts';
+
 export interface DeliveryResult {
   mode: 'twilio' | 'resend' | 'sandbox';
   channel: 'sms' | 'voice' | 'email';
@@ -32,8 +34,10 @@ export async function sendSmsOtp(phone: string, code: string): Promise<DeliveryR
     return { mode: 'twilio', channel: 'sms', delivered: true };
   }
 
-  // Never pretend an OTP was delivered in production. Sandbox codes are development-only.
-  if (process.env.NODE_ENV === 'production') {
+  // The free self-contained mode has no SMS account; it returns a verification
+  // challenge code to the caller instead of pretending an SMS was delivered.
+  // Supabase/production deployments still require real Twilio credentials.
+  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
     throw new Error('خدمة إرسال SMS غير مهيأة. اضبط TWILIO_ACCOUNT_SID وTWILIO_AUTH_TOKEN وTWILIO_PHONE_NUMBER قبل تشغيل تسجيل الهاتف في الإنتاج.');
   }
   return {
@@ -73,8 +77,7 @@ export async function sendVoiceOtp(phone: string, code: string): Promise<Deliver
     return { mode: 'twilio', channel: 'voice', delivered: true };
   }
 
-  // Never pretend a verification call happened in production.
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
     throw new Error('خدمة المكالمة الصوتية غير مهيأة. اضبط بيانات Twilio قبل تشغيل التحقق الصوتي في الإنتاج.');
   }
   return {
@@ -115,7 +118,7 @@ export async function sendRecoveryEmail(email: string, code: string, purpose: st
     return { mode: 'resend', channel: 'email', delivered: true };
   }
 
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' && !isLocalMode) {
     throw new Error('خدمة البريد غير مهيأة. اضبط RESEND_API_KEY وEMAIL_FROM قبل تشغيل استعادة الحساب في الإنتاج.');
   }
   return {

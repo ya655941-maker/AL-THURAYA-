@@ -15,8 +15,10 @@ import {
   createDbBackupSnapshot,
   restoreDbBackupSnapshot,
   prepareTransaction,
+  ensureLocalSessionSecret,
+  isLocalMode,
 } from './server/db.ts';
-import { checkAttachmentStorage, signAttachmentIfStored, uploadPrivateAttachment } from './server/storage.ts';
+import { checkAttachmentStorage, LOCAL_UPLOAD_DIR, signAttachmentIfStored, uploadPrivateAttachment, verifyLocalAttachmentUrl } from './server/storage.ts';
 import { ownedAttachmentKey } from './server/storage-paths.ts';
 import {
   buildOtpAuthUri,
@@ -377,6 +379,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production' && (process.env.SESSION_SECRET?.trim().length || 0) < 32) {
     throw new Error('Production requires a SESSION_SECRET with at least 32 characters.');
   }
+  ensureLocalSessionSecret();
   await db.healthCheck();
   await checkAttachmentStorage();
 
@@ -462,6 +465,35 @@ async function startServer() {
     next();
   });
 
+  // Signed private attachments served locally when no Supabase storage is configured.
+  // Links are HMAC-signed with an expiry and are never publicly listable.
+  app.get('/api/uploads/*', (req: Request, res: Response) => {
+    if (!isLocalMode) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    const rawKey = String((req.params as Record<string, string>)[0] || '');
+    let key = '';
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      res.status(400).json({ error: 'INVALID_ATTACHMENT' });
+      return;
+    }
+    if (!verifyLocalAttachmentUrl(key, req.query.exp, req.query.sig)) {
+      res.status(403).json({ error: 'INVALID_OR_EXPIRED_LINK' });
+      return;
+    }
+    const filePath = path.resolve(LOCAL_UPLOAD_DIR, key);
+    if (!filePath.startsWith(path.resolve(LOCAL_UPLOAD_DIR) + path.sep) || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(filePath);
+  });
+
   // Health endpoint
   app.get('/api/health', asyncHandler(async (_req, res) => {
     const twilioReady = Boolean(
@@ -484,8 +516,9 @@ async function startServer() {
       ok: true,
       app: 'AL THURAYA',
       packageId: 'com.thuraya.messenger',
-      database: 'supabase-postgres',
-      attachments: 'supabase-private',
+      database: isLocalMode ? 'local-sqlite' : 'supabase-postgres',
+      attachments: isLocalMode ? 'local-private-signed' : 'supabase-private',
+      mode: isLocalMode ? 'free-local' : 'supabase',
       smsMode: twilioReady ? 'twilio' : 'sandbox',
       voiceMode: twilioReady ? 'twilio' : 'sandbox',
       emailMode: process.env.RESEND_API_KEY ? 'resend' : 'sandbox',
