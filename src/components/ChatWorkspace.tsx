@@ -131,6 +131,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const activeChat = useMemo(() => chats.find((c) => c.id === activeChatId) || null, [chats, activeChatId]);
   activeChatRef.current = activeChat;
 
+  // Android hardware/browser Back returns from an open conversation to the chat list.
+  useEffect(() => {
+    if (!activeChatId) return;
+
+    const backState = { ...(window.history.state || {}), thurayaChat: activeChatId };
+    window.history.pushState(backState, '');
+
+    const handleBack = () => {
+      onSelectChat(null);
+    };
+
+    window.addEventListener('popstate', handleBack);
+    return () => {
+      window.removeEventListener('popstate', handleBack);
+      if (window.history.state?.thurayaChat === activeChatId) {
+        const { thurayaChat: _chatMarker, ...previousState } = window.history.state;
+        window.history.replaceState(previousState, '');
+      }
+    };
+  }, [activeChatId, onSelectChat]);
+
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3500);
@@ -854,7 +875,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </aside>
 
       {/* Active Chat Pane */}
-      <section className={`${activeChatId ? 'flex' : 'hidden md:flex'} flex-1 flex-col min-w-0 bg-[#F4F6F6] dark:bg-[#0B1114]`}>
+      <section className={`${activeChatId ? 'flex' : 'hidden md:flex'} flex-1 flex-col min-w-0 min-h-0 overflow-hidden bg-[#F4F6F6] dark:bg-[#0B1114]`}>
         {!activeChat ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
             <div className="w-16 h-16 rounded-2xl bg-[#0D5C54]/10 dark:bg-[#1F9D8B]/15 text-[#0D5C54] dark:text-[#1F9D8B] flex items-center justify-center mb-4">
@@ -866,11 +887,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         ) : (
           <>
             {/* Chat Header */}
-            <header className="px-4 py-3 bg-white dark:bg-[#121B20] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+            <header className="shrink-0 px-4 py-3 bg-white dark:bg-[#121B20] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onSelectChat(null)}
+                  onClick={() => window.history.back()}
+                  aria-label={lang === 'ar' ? 'العودة إلى قائمة المحادثات' : 'Back to chats'}
                   className="md:hidden min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
                   {lang === 'ar' ? <ArrowRight className="w-5 h-5" /> : <ArrowLeft className="w-5 h-5" />}
@@ -1029,7 +1051,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             )}
 
             {/* Messages Feed */}
-            <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-2.5">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-6 py-4 space-y-2.5">
               {activeChat.type === 'direct' && activeChat.peer?.publicKeyJwk && (
                 <div className="mx-auto max-w-md text-center py-2 px-4 text-xs text-slate-500 dark:text-slate-400">
                   <Lock className="w-3.5 h-3.5 inline me-1 text-[#0D5C54] dark:text-[#1F9D8B]" />
@@ -1279,7 +1301,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             )}
 
             {/* Message Composer */}
-            <footer className="p-3 bg-white dark:bg-[#121B20] border-t border-slate-200 dark:border-slate-800 relative">
+            <footer className="shrink-0 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-[#121B20] border-t border-slate-200 dark:border-slate-800 relative z-20">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1372,7 +1394,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleSendText} className="flex items-center gap-2">
+                <form onSubmit={handleSendText} className="flex w-full min-w-0 items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setShowAttachMenu((v) => !v)}
@@ -1397,14 +1419,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       handleTyping();
                     }}
                     placeholder={dict.typeMessage}
-                    className="flex-1 min-h-[44px] px-4 rounded-xl bg-slate-100 dark:bg-[#0B1114] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
+                    className="flex-1 min-w-0 min-h-[44px] px-4 rounded-xl bg-slate-100 dark:bg-[#0B1114] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
                   />
                   {textInput.trim() ? (
                     <button
                       type="submit"
                       disabled={sending}
                       aria-label={dict.send}
-                      className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] text-white flex items-center justify-center"
+                      className="shrink-0 min-h-[44px] min-w-[48px] px-4 rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] text-white flex items-center justify-center shadow-md"
                     >
                       <Send className="w-4 h-4" />
                     </button>
