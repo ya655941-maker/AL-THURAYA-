@@ -16,6 +16,7 @@ types.setTypeParser(20, (value) => {
 // Configuring DATABASE_URL keeps the existing Supabase PostgreSQL + private
 // storage path unchanged.
 const databaseUrl = process.env.DATABASE_URL?.trim();
+export { DATA_DIR } from './sqlite-db.ts';
 export const isLocalMode = !databaseUrl;
 export const storageMode: 'local' | 'supabase' = isLocalMode ? 'local' : 'supabase';
 
