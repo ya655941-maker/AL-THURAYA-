@@ -5,8 +5,8 @@
     android:viewportWidth="512"
     android:viewportHeight="512">
     <path android:fillColor="#071A3B" android:pathData="M0,0h512v512h-512z"/>
-    <path android:fillColor="#00000000" android:strokeColor="#D99A27" android:strokeWidth="9"
-        android:pathData="M256,82a174,174 0,1 0,0.1 0 M256,256m-205,0a205,92 -28,1 0,410 0a205,92 -28,1 0,-410 0"/>
+    <path android:fillColor="#00000000" android:strokeColor="#D99A27" android:strokeWidth="8"
+        android:pathData="M256,82 A174,174 0,1 1,255.9 82 M40,256 C105,145 407,90 472,256 C407,422 105,367 40,256"/>
     <path android:fillColor="#F8D66D" android:strokeColor="#FFF0A5" android:strokeWidth="5"
         android:pathData="M256,58 L286,207 L435,256 L286,286 L256,454 L226,286 L77,256 L226,207 Z"/>
     <path android:fillColor="#09224B" android:strokeColor="#F8D66D" android:strokeWidth="4"
