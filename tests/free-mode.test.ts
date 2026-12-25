@@ -82,32 +82,25 @@ test('free local mode: health, auth, chat, websocket message, signed attachment'
     assert.ok(chat.chatId);
 
     const ticket = await jsonRequest('/api/ws-ticket', { method: 'POST', token: bob.token, body: '{}' });
-    const received = new Promise<Record<string, any>>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?ticket=${ticket.ticket}`);
-      const timer = setTimeout(() => { ws.close(); reject(new Error('WebSocket timeout')); }, 10_000);
-      ws.on('open', async () => {
-        try {
-          const sent = await jsonRequest(`/api/chats/${chat.chatId}/messages`, {
-            method: 'POST', token: alice.token, body: JSON.stringify({ content: 'مرحبا من الثريا', type: 'text' }),
-          });
-          console.log('DEBUG_SENT', JSON.stringify(sent));
-          assert.ok(sent.message?.id);
-        } catch (error) {
-          clearTimeout(timer);
-          reject(error);
-        }
-      });
-      ws.on('message', (raw) => {
-        const msg = JSON.parse(raw.toString());
-        if (msg.event === 'message:new') {
-          clearTimeout(timer);
-          ws.close();
-          resolve(msg);
-        }
-      });
-      ws.on('error', (error) => { clearTimeout(timer); reject(error); });
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?ticket=${ticket.ticket}`);
+    const messageEvents: Record<string, any>[] = [];
+    ws.on('message', (raw) => {
+      messageEvents.push(JSON.parse(raw.toString()));
     });
-    const event = await received;
+    await new Promise<void>((resolve, reject) => {
+      ws.on('open', () => resolve());
+      ws.on('error', reject);
+    });
+    const sent = await jsonRequest(`/api/chats/${chat.chatId}/messages`, {
+      method: 'POST', token: alice.token, body: JSON.stringify({ content: 'مرحبا من الثريا', type: 'text' }),
+    });
+    assert.ok(sent.message?.id);
+    for (let i = 0; i < 40 && !messageEvents.some((m) => m.event === 'message:new'); i += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    ws.close();
+    const event = messageEvents.find((m) => m.event === 'message:new');
+    assert.ok(event, 'WebSocket did not deliver message:new');
     assert.equal(event.event, 'message:new');
     assert.equal(event.payload.content, 'مرحبا من الثريا');
     assert.equal(event.payload.chatId, chat.chatId);
