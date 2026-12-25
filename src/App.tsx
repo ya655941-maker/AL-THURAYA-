@@ -25,7 +25,7 @@ import { useOnlineStatus } from './hooks/usePWAInstall';
 import { t } from './i18n/translations';
 import { signOutGoogleSafely } from './lib/firebase';
 import type { ChatMessage, ChatSummary, Language, PeerUser, ThemeMode, TwoFaMethods, UserProfile } from './types';
-import { apiRequest, resolveWsOrigin, setAuthToken } from './utils/api';
+import { apiRequest, resolveApiUrl, resolveWsOrigin, setAuthToken } from './utils/api';
 import { ensureUserE2EEKeypair } from './utils/e2ee';
 
 type ActiveTab = 'chats' | 'statuses' | 'calls' | 'settings' | 'admin';
@@ -61,6 +61,7 @@ export default function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [realtimeTransport, setRealtimeTransport] = useState<'websocket' | 'sse' | null>(null);
   const [wsSyncTick, setWsSyncTick] = useState(0);
   const [typingMap, setTypingMap] = useState<Record<string, string[]>>({});
 
@@ -78,6 +79,8 @@ export default function App() {
   const [callNotice, setCallNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const realtimeStreamRef = useRef<AbortController | null>(null);
+  const sseActiveRef = useRef(false);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   activeCallRef.current = activeCall;
   const userRef = useRef<UserProfile | null>(null);
@@ -175,6 +178,10 @@ export default function App() {
   const sendWs = useCallback((event: string, payload: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ event, payload }));
+      return;
+    }
+    if (sseActiveRef.current) {
+      apiRequest('/api/realtime/event', { method: 'POST', body: { event, payload } }).catch(() => {});
     }
   }, []);
 
@@ -189,6 +196,68 @@ export default function App() {
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    let sseRetryTimer: number | null = null;
+    let fallbackStarted = false;
+    let handleRealtimeRaw: ((rawData: string) => void) | null = null;
+
+    // Fallback transport for hosting proxies that drop WebSocket upgrades.
+    // Uses the same single-use ticket and the same event payloads as /ws.
+    const startSse = async () => {
+      if (cancelled || fallbackStarted) return;
+      fallbackStarted = true;
+      const controller = new AbortController();
+      realtimeStreamRef.current = controller;
+      try {
+        const { ticket } = await apiRequest<{ ticket: string }>('/api/ws-ticket', { method: 'POST' });
+        if (cancelled) return;
+        const resp = await fetch(resolveApiUrl(`/api/realtime/stream?ticket=${encodeURIComponent(ticket)}`), {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream', 'X-Requested-With': 'XMLHttpRequest' },
+          credentials: 'include',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!resp.ok || !resp.body) throw new Error(`Realtime stream failed (${resp.status})`);
+        sseActiveRef.current = true;
+        if (!cancelled) {
+          setRealtimeTransport('sse');
+          setWsConnected(true);
+          setWsSyncTick((n) => n + 1);
+          refreshChats();
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const block = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            for (const line of block.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const raw = line.slice(5).trim();
+              if (raw && handleRealtimeRaw) handleRealtimeRaw(raw);
+            }
+            boundary = buffer.indexOf('\n\n');
+          }
+        }
+        throw new Error('Realtime stream ended');
+      } catch {
+        // Retry is scheduled in finally.
+      } finally {
+        sseActiveRef.current = false;
+        if (realtimeStreamRef.current === controller) realtimeStreamRef.current = null;
+        fallbackStarted = false;
+        if (!cancelled && userRef.current) {
+          setWsConnected(false);
+          setRealtimeTransport(null);
+          sseRetryTimer = window.setTimeout(startSse, 4000);
+        }
+      }
+    };
 
     const connect = async () => {
       try {
@@ -196,27 +265,30 @@ export default function App() {
         if (cancelled) return;
         const ws = new WebSocket(`${resolveWsOrigin()}/ws?ticket=${encodeURIComponent(ticket)}`);
         wsRef.current = ws;
+        let opened = false;
 
         ws.onopen = () => {
           if (cancelled) {
             ws.close();
             return;
           }
+          opened = true;
+          setRealtimeTransport('websocket');
           setWsConnected(true);
           setWsSyncTick((n) => n + 1);
           refreshChats();
         };
 
-        ws.onmessage = (ev) => {
+        const handleSocketRaw = (rawData: string) => {
           try {
-            const parsed = JSON.parse(ev.data) as { event: string; payload: Record<string, unknown> };
+            const parsed = JSON.parse(rawData) as { event: string; payload: Record<string, unknown> };
             const { event, payload } = parsed;
 
             if (event === 'message:new') {
               const msg = payload as unknown as ChatMessage;
               setIncomingMessages((prev) => [...prev.slice(-80), msg]);
-              if (ws.readyState === WebSocket.OPEN && msg.senderId !== userRef.current?.id) {
-                ws.send(JSON.stringify({ event: 'receipt:delivered', payload: { messageId: msg.id } }));
+              if ((ws.readyState === WebSocket.OPEN || sseActiveRef.current) && msg.senderId !== userRef.current?.id) {
+                sendWs('receipt:delivered', { messageId: msg.id });
                 const viewingSame =
                   typeof document !== 'undefined' &&
                   document.visibilityState === 'visible' &&
@@ -310,10 +382,16 @@ export default function App() {
             // ignore
           }
         };
+        handleRealtimeRaw = handleSocketRaw;
+        ws.onmessage = (ev) => handleSocketRaw(ev.data);
 
         ws.onclose = () => {
           setWsConnected(false);
-          if (!cancelled && userRef.current) {
+          if (cancelled) return;
+          if (!opened) {
+            setRealtimeTransport(null);
+            startSse();
+          } else if (userRef.current) {
             reconnectTimer = window.setTimeout(connect, 2500);
           }
         };
@@ -329,8 +407,13 @@ export default function App() {
     return () => {
       cancelled = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (sseRetryTimer) clearTimeout(sseRetryTimer);
+      realtimeStreamRef.current?.abort();
+      realtimeStreamRef.current = null;
+      sseActiveRef.current = false;
       if (wsRef.current) {
         wsRef.current.onclose = null;
+        wsRef.current.onmessage = null;
         wsRef.current.close();
         wsRef.current = null;
       }
@@ -380,7 +463,7 @@ export default function App() {
   };
 
   const handleStartCall = (peer: PeerUser, chatId: string, callType: 'audio' | 'video') => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+    if ((!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) && !sseActiveRef.current) {
       setCallNotice(
         lang === 'ar'
           ? 'الاتصال الفوري غير متصل حالياً. تأكد من الإنترنت وأعد المحاولة.'
@@ -520,7 +603,7 @@ export default function App() {
 
         <div className="flex flex-col items-center gap-2">
           <div
-            title={wsConnected ? 'WebSocket Connected' : 'Connecting...'}
+            title={wsConnected ? (realtimeTransport === 'sse' ? 'Realtime Connected (SSE)' : 'WebSocket Connected') : 'Connecting...'}
             className={`w-2.5 h-2.5 rounded-full ${wsConnected ? 'bg-emerald-500' : 'bg-amber-500'}`}
           />
           {appLockHash && (
