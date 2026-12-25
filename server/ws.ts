@@ -9,8 +9,17 @@ interface AuthedSocket extends WebSocket {
   isAlive?: boolean;
 }
 
+export interface RealtimeStreamClient {
+  userId: string;
+  sessionId: string;
+  send: (serialized: string) => void;
+  close: () => void;
+}
+
 const userSockets = new Map<string, Set<AuthedSocket>>();
+const userStreams = new Map<string, Set<RealtimeStreamClient>>();
 const wsTickets = new Map<string, { userId: string; sessionId: string; expiresAt: number }>();
+let realtimeEventHandler: ((userId: string, event: string, payload: Record<string, unknown>) => Promise<void>) | null = null;
 
 export function issueWsTicket(userId: string, sessionId: string): string {
   const ticket = generateToken();
@@ -23,14 +32,34 @@ export function issueWsTicket(userId: string, sessionId: string): string {
 }
 
 export function broadcastToUser(userId: string, event: string, payload: unknown): void {
-  const sockets = userSockets.get(userId);
-  if (!sockets || sockets.size === 0) return;
   const serialized = JSON.stringify({ event, payload });
-  for (const ws of sockets) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(serialized);
+  const sockets = userSockets.get(userId);
+  if (sockets) {
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(serialized);
+      }
     }
   }
+  const streams = userStreams.get(userId);
+  if (streams) {
+    for (const stream of streams) {
+      try {
+        stream.send(serialized);
+      } catch {
+        // stream cleanup is handled by its close listener
+      }
+    }
+  }
+}
+
+export async function dispatchRealtimeEvent(
+  userId: string,
+  event: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  if (!realtimeEventHandler) return;
+  await realtimeEventHandler(userId, event, payload);
 }
 
 export function disconnectSessionSockets(sessionId: string): void {
@@ -41,17 +70,27 @@ export function disconnectSessionSockets(sessionId: string): void {
       }
     }
   }
+  for (const [, streams] of userStreams) {
+    for (const stream of streams) {
+      if (stream.sessionId === sessionId) {
+        stream.close();
+      }
+    }
+  }
 }
 
 export function getOnlineUserIds(): string[] {
-  return Array.from(userSockets.keys());
+  return Array.from(new Set([...userSockets.keys(), ...userStreams.keys()]));
+}
+
+function hasLiveConnection(userId: string): boolean {
+  return (userSockets.get(userId)?.size || 0) > 0 || (userStreams.get(userId)?.size || 0) > 0;
 }
 
 export function getActiveConnectionsCount(): number {
   let count = 0;
-  for (const sockets of userSockets.values()) {
-    count += sockets.size;
-  }
+  for (const sockets of userSockets.values()) count += sockets.size;
+  for (const streams of userStreams.values()) count += streams.size;
   return count;
 }
 
@@ -69,7 +108,9 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return map;
 }
 
-async function authenticateUpgrade(req: IncomingMessage): Promise<{ userId: string; sessionId: string } | null> {
+export async function authenticateRealtimeRequest(
+  req: Pick<IncomingMessage, 'url' | 'headers'>
+): Promise<{ userId: string; sessionId: string } | null> {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
     const ticket = url.searchParams.get('ticket');
@@ -143,7 +184,7 @@ export function setupWebSocketServer(server: HttpServer): void {
       return; // Let Vite or other handlers manage non-/ws upgrades if any
     }
 
-    const auth = await authenticateUpgrade(req);
+    const auth = await authenticateRealtimeRequest(req);
     if (!auth) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
