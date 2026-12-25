@@ -94,7 +94,6 @@ test('free local mode: health, auth, chat, websocket message, signed attachment'
     const sent = await jsonRequest(`/api/chats/${chat.chatId}/messages`, {
       method: 'POST', token: alice.token, body: JSON.stringify({ content: 'مرحبا من الثريا', type: 'text' }),
     });
-    console.log('DEBUG_SENT', JSON.stringify(sent));
     assert.ok(sent.message?.id);
     for (let i = 0; i < 40 && !messageEvents.some((m) => m.event === 'message:new'); i += 1) {
       await new Promise((r) => setTimeout(r, 100));
