@@ -19,7 +19,6 @@ export interface RealtimeStreamClient {
 const userSockets = new Map<string, Set<AuthedSocket>>();
 const userStreams = new Map<string, Set<RealtimeStreamClient>>();
 const wsTickets = new Map<string, { userId: string; sessionId: string; expiresAt: number }>();
-let realtimeEventHandler: ((userId: string, event: string, payload: Record<string, unknown>) => Promise<void>) | null = null;
 
 export function issueWsTicket(userId: string, sessionId: string): string {
   const ticket = generateToken();
@@ -58,8 +57,7 @@ export async function dispatchRealtimeEvent(
   event: string,
   payload: Record<string, unknown>
 ): Promise<void> {
-  if (!realtimeEventHandler) return;
-  await realtimeEventHandler(userId, event, payload);
+  await processRealtimeEvent(userId, event, payload);
 }
 
 export function disconnectSessionSockets(sessionId: string): void {
@@ -175,6 +173,172 @@ async function broadcastPresence(userId: string, online: boolean): Promise<void>
   }
 }
 
+/**
+ * Registers a long-lived SSE stream for a signed-in user and returns an
+ * idempotent cleanup callback that updates presence when the last live
+ * connection for that user goes away.
+ */
+export async function registerRealtimeStream(client: RealtimeStreamClient): Promise<() => void> {
+  if (!userStreams.has(client.userId)) {
+    userStreams.set(client.userId, new Set());
+  }
+  userStreams.get(client.userId)!.add(client);
+
+  await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), client.userId);
+  await broadcastPresence(client.userId, true);
+
+  let cleaned = false;
+  return () => {
+    if (cleaned) return;
+    cleaned = true;
+    const set = userStreams.get(client.userId);
+    if (set) {
+      set.delete(client);
+      if (set.size === 0) userStreams.delete(client.userId);
+    }
+    if (!hasLiveConnection(client.userId)) {
+      void (async () => {
+        await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), client.userId);
+        await broadcastPresence(client.userId, false);
+      })().catch(() => {
+        // ignore presence cleanup errors
+      });
+    }
+  };
+}
+
+async function processRealtimeEvent(
+  userId: string,
+  event: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  if (event === 'typing:start' || event === 'typing:stop') {
+    const chatId = String(payload.chatId || '');
+    if (!chatId) return;
+    const isMember = await db
+      .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
+      .get(chatId, userId);
+    if (!isMember) return;
+    const members = await db
+      .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id != ?')
+      .all(chatId, userId) as Array<{ user_id: string }>;
+    for (const m of members) {
+      if (!await isBlockedBetween(userId, m.user_id)) {
+        broadcastToUser(m.user_id, event, { chatId, userId });
+      }
+    }
+    return;
+  }
+
+  if (event === 'receipt:delivered') {
+    const messageId = String(payload.messageId || '');
+    if (!messageId) return;
+    const msg = await db
+      .prepare('SELECT id, chat_id, sender_id FROM messages WHERE id = ?')
+      .get(messageId) as { id: string; chat_id: string; sender_id: string } | undefined;
+    if (!msg || msg.sender_id === userId) return;
+    const isMember = await db
+      .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
+      .get(msg.chat_id, userId);
+    if (!isMember) return;
+    const ts = Date.now();
+    await db.prepare(
+      `INSERT INTO message_receipts (message_id, user_id, delivered_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(message_id, user_id) DO UPDATE SET delivered_at = COALESCE(delivered_at, excluded.delivered_at)`
+    ).run(messageId, userId, ts);
+    broadcastToUser(msg.sender_id, 'receipt:update', {
+      messageId,
+      chatId: msg.chat_id,
+      userId,
+      deliveredAt: ts,
+    });
+    return;
+  }
+
+  if (event === 'call:invite') {
+    const calleeId = String(payload.calleeId || '');
+    const callType = payload.callType === 'video' ? 'video' : 'audio';
+    const chatId = payload.chatId ? String(payload.chatId) : null;
+    if (!calleeId || calleeId === userId || await isBlockedBetween(userId, calleeId)) return;
+
+    const callee = await db
+      .prepare('SELECT id, is_banned FROM users WHERE id = ?')
+      .get(calleeId) as { id: string; is_banned: number } | undefined;
+    if (!callee || callee.is_banned === 1) return;
+
+    if (chatId) {
+      const callerMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
+      const calleeMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, calleeId);
+      if (!callerMember || !calleeMember) return;
+    }
+
+    const callId = generateId('call');
+    const startedAt = Date.now();
+    await db.prepare(
+      `INSERT INTO calls (id, caller_id, callee_id, chat_id, call_type, status, started_at)
+       VALUES (?, ?, ?, ?, ?, 'ringing', ?)`
+    ).run(callId, userId, calleeId, chatId, callType, startedAt);
+
+    const caller = await db
+      .prepare('SELECT id, display_name, avatar_url FROM users WHERE id = ?')
+      .get(userId) as { id: string; display_name: string; avatar_url: string } | undefined;
+
+    broadcastToUser(userId, 'call:created', { callId, calleeId, callType, startedAt });
+    broadcastToUser(calleeId, 'call:incoming', {
+      callId,
+      callerId: userId,
+      callerName: caller?.display_name || 'User',
+      callerAvatar: caller?.avatar_url || '',
+      callType,
+      chatId,
+      offer: payload.offer,
+    });
+    return;
+  }
+
+  if (
+    event === 'call:accept' ||
+    event === 'call:decline' ||
+    event === 'call:offer' ||
+    event === 'call:answer' ||
+    event === 'call:ice' ||
+    event === 'call:end'
+  ) {
+    const callId = String(payload.callId || '');
+    const targetUserId = String(payload.targetUserId || '');
+    if (!callId || !targetUserId) return;
+
+    const call = await db
+      .prepare('SELECT * FROM calls WHERE id = ? AND (caller_id = ? OR callee_id = ?)')
+      .get(callId, userId, userId) as
+      | { id: string; caller_id: string; callee_id: string; started_at: number; status: string }
+      | undefined;
+    if (!call) return;
+
+    const expectedPeerId = call.caller_id === userId ? call.callee_id : call.caller_id;
+    if (targetUserId !== expectedPeerId || await isBlockedBetween(userId, expectedPeerId)) return;
+
+    if (event === 'call:accept') {
+      await db.prepare("UPDATE calls SET status = 'active' WHERE id = ?").run(callId);
+    } else if (event === 'call:decline') {
+      await db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(Date.now(), callId);
+    } else if (event === 'call:end') {
+      const endedAt = Date.now();
+      const durationSec = call.status === 'active' ? Math.max(1, Math.round((endedAt - call.started_at) / 1000)) : 0;
+      const nextStatus = call.status === 'ringing' ? 'missed' : 'ended';
+      await db.prepare('UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?').run(
+        nextStatus,
+        endedAt,
+        durationSec,
+        callId
+      );
+    }
+
+    broadcastToUser(expectedPeerId, event, { ...payload, fromUserId: userId });
+  }
+}
+
 export function setupWebSocketServer(server: HttpServer): void {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -218,133 +382,8 @@ export function setupWebSocketServer(server: HttpServer): void {
     ws.on('message', async (rawData) => {
       try {
         const parsed = JSON.parse(rawData.toString()) as { event?: string; payload?: Record<string, unknown> };
-        if (!parsed.event) return;
-        const payload = parsed.payload || {};
-
-        if (parsed.event === 'typing:start' || parsed.event === 'typing:stop') {
-          const chatId = String(payload.chatId || '');
-          if (!chatId) return;
-          const isMember = await db
-            .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
-            .get(chatId, userId);
-          if (!isMember) return;
-          const members = await db
-            .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id != ?')
-            .all(chatId, userId) as Array<{ user_id: string }>;
-          for (const m of members) {
-            if (!await isBlockedBetween(userId, m.user_id)) {
-              broadcastToUser(m.user_id, parsed.event, { chatId, userId });
-            }
-          }
-          return;
-        }
-
-        if (parsed.event === 'receipt:delivered') {
-          const messageId = String(payload.messageId || '');
-          if (!messageId) return;
-          const msg = await db
-            .prepare('SELECT id, chat_id, sender_id FROM messages WHERE id = ?')
-            .get(messageId) as { id: string; chat_id: string; sender_id: string } | undefined;
-          if (!msg || msg.sender_id === userId) return;
-          const isMember = await db
-            .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
-            .get(msg.chat_id, userId);
-          if (!isMember) return;
-          const ts = Date.now();
-          await db.prepare(
-            `INSERT INTO message_receipts (message_id, user_id, delivered_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(message_id, user_id) DO UPDATE SET delivered_at = COALESCE(delivered_at, excluded.delivered_at)`
-          ).run(messageId, userId, ts);
-          broadcastToUser(msg.sender_id, 'receipt:update', {
-            messageId,
-            chatId: msg.chat_id,
-            userId,
-            deliveredAt: ts,
-          });
-          return;
-        }
-
-        if (parsed.event === 'call:invite') {
-          const calleeId = String(payload.calleeId || '');
-          const callType = payload.callType === 'video' ? 'video' : 'audio';
-          const chatId = payload.chatId ? String(payload.chatId) : null;
-          if (!calleeId || calleeId === userId || await isBlockedBetween(userId, calleeId)) return;
-
-          const callee = await db
-            .prepare('SELECT id, is_banned FROM users WHERE id = ?')
-            .get(calleeId) as { id: string; is_banned: number } | undefined;
-          if (!callee || callee.is_banned === 1) return;
-
-          if (chatId) {
-            const callerMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
-            const calleeMember = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, calleeId);
-            if (!callerMember || !calleeMember) return;
-          }
-
-          const callId = generateId('call');
-          const startedAt = Date.now();
-          await db.prepare(
-            `INSERT INTO calls (id, caller_id, callee_id, chat_id, call_type, status, started_at)
-             VALUES (?, ?, ?, ?, ?, 'ringing', ?)`
-          ).run(callId, userId, calleeId, chatId, callType, startedAt);
-
-          const caller = await db
-            .prepare('SELECT id, display_name, avatar_url FROM users WHERE id = ?')
-            .get(userId) as { id: string; display_name: string; avatar_url: string } | undefined;
-
-          broadcastToUser(userId, 'call:created', { callId, calleeId, callType, startedAt });
-          broadcastToUser(calleeId, 'call:incoming', {
-            callId,
-            callerId: userId,
-            callerName: caller?.display_name || 'User',
-            callerAvatar: caller?.avatar_url || '',
-            callType,
-            chatId,
-            offer: payload.offer,
-          });
-          return;
-        }
-
-        if (
-          parsed.event === 'call:accept' ||
-          parsed.event === 'call:decline' ||
-          parsed.event === 'call:offer' ||
-          parsed.event === 'call:answer' ||
-          parsed.event === 'call:ice' ||
-          parsed.event === 'call:end'
-        ) {
-          const callId = String(payload.callId || '');
-          const targetUserId = String(payload.targetUserId || '');
-          if (!callId || !targetUserId) return;
-
-          const call = await db
-            .prepare('SELECT * FROM calls WHERE id = ? AND (caller_id = ? OR callee_id = ?)')
-            .get(callId, userId, userId) as
-            | { id: string; caller_id: string; callee_id: string; started_at: number; status: string }
-            | undefined;
-          if (!call) return;
-
-          const expectedPeerId = call.caller_id === userId ? call.callee_id : call.caller_id;
-          if (targetUserId !== expectedPeerId || await isBlockedBetween(userId, expectedPeerId)) return;
-
-          if (parsed.event === 'call:accept') {
-            await db.prepare("UPDATE calls SET status = 'active' WHERE id = ?").run(callId);
-          } else if (parsed.event === 'call:decline') {
-            await db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(Date.now(), callId);
-          } else if (parsed.event === 'call:end') {
-            const endedAt = Date.now();
-            const durationSec = call.status === 'active' ? Math.max(1, Math.round((endedAt - call.started_at) / 1000)) : 0;
-            const nextStatus = call.status === 'ringing' ? 'missed' : 'ended';
-            await db.prepare('UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?').run(
-              nextStatus,
-              endedAt,
-              durationSec,
-              callId
-            );
-          }
-
-          broadcastToUser(expectedPeerId, parsed.event, { ...payload, fromUserId: userId });
+        if (parsed.event) {
+          await processRealtimeEvent(userId, parsed.event, parsed.payload || {});
         }
       } catch {
         // Ignore malformed WS payloads
@@ -357,9 +396,11 @@ export function setupWebSocketServer(server: HttpServer): void {
         set.delete(ws);
         if (set.size === 0) {
           userSockets.delete(userId);
-          await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
-          await broadcastPresence(userId, false);
         }
+      }
+      if (!hasLiveConnection(userId)) {
+        await db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
+        await broadcastPresence(userId, false);
       }
     });
   });
