@@ -1,6 +1,8 @@
 package com.thuraya.messenger;
 
 import android.Manifest;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -31,6 +33,7 @@ public class MainActivity extends BridgeActivity {
     private ActivityResultLauncher<Intent> googleSignInLauncher;
     private boolean jsBridgeAttached = false;
     private boolean biometricBridgeAttached = false;
+    private boolean speakerBridgeAttached = false;
 
     private void enableWebViewCookiesAndBridge() {
         CookieManager cookieManager = CookieManager.getInstance();
@@ -46,6 +49,10 @@ public class MainActivity extends BridgeActivity {
                 if (!biometricBridgeAttached) {
                     webView.addJavascriptInterface(new BiometricJsBridge(), "ThurayaBiometric");
                     biometricBridgeAttached = true;
+                }
+                if (!speakerBridgeAttached) {
+                    webView.addJavascriptInterface(new SpeakerphoneJsBridge(), "ThurayaAudioRoute");
+                    speakerBridgeAttached = true;
                 }
             }
         }
@@ -100,6 +107,53 @@ public class MainActivity extends BridgeActivity {
                     .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
                     .build();
                 prompt.authenticate(info);
+            });
+        }
+    }
+
+    private class SpeakerphoneJsBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return getSystemService(AUDIO_SERVICE) instanceof AudioManager;
+        }
+
+        @JavascriptInterface
+        public boolean setSpeakerphone(boolean enabled) {
+            runOnUiThread(() -> {
+                AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+                if (audioManager == null) return;
+                audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    int targetType = enabled
+                        ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
+                    for (AudioDeviceInfo device : audioManager.getAvailableCommunicationDevices()) {
+                        if (device.getType() == targetType) {
+                            audioManager.setCommunicationDevice(device);
+                            return;
+                        }
+                    }
+                    if (enabled) {
+                        audioManager.clearCommunicationDevice();
+                    }
+                } else {
+                    audioManager.setSpeakerphoneOn(enabled);
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void resetAudioRoute() {
+            runOnUiThread(() -> {
+                AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+                if (audioManager == null) return;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice();
+                } else {
+                    audioManager.setSpeakerphoneOn(false);
+                }
+                audioManager.setMode(AudioManager.MODE_NORMAL);
             });
         }
     }
