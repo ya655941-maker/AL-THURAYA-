@@ -416,7 +416,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </button>
             <button
               type="button"
-              onClick={toggleMic
+              onClick={toggleMic}
               className={`w-14 h-14 rounded-full flex items-center justify-center ${
                 micMuted ? 'bg-white text-slate-900' : 'bg-white/15 hover:bg-white/25'
               }`}
