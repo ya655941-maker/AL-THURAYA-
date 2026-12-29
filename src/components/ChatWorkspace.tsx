@@ -720,6 +720,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const formatTime = (ts: number) =>
     new Date(ts).toLocaleTimeString(lang === 'ar' ? 'ar-SA' : 'en-US', { hour: '2-digit', minute: '2-digit' });
+  const formatLastSeen = (ts: number) =>
+    new Intl.DateTimeFormat(lang === 'ar' ? 'ar-SA' : 'en-US', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(new Date(ts));
 
   const activeTypingUsers = activeChatId ? typingMap[activeChatId] || [] : [];
 
@@ -926,7 +931,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         : activeChat.peer?.isOnline
                           ? dict.online
                           : activeChat.peer?.lastSeenAt
-                            ? `${dict.lastSeen} ${formatTime(activeChat.peer.lastSeenAt)}`
+                            ? `${dict.lastSeen} ${formatLastSeen(activeChat.peer.lastSeenAt)}`
                             : dict.offline}
                   </p>
                 </div>

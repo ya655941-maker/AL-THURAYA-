@@ -88,6 +88,12 @@ export default function App() {
   userRef.current = user;
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChatId;
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => () => {
+    for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
+    typingTimersRef.current.clear();
+  }, []);
 
   const showBrowserNotification = useCallback((title: string, body: string, tag: string) => {
     try {
@@ -334,13 +340,31 @@ export default function App() {
             } else if (event === 'typing:start') {
               const chatId = String(payload.chatId || '');
               const uid = String(payload.userId || '');
-              setTypingMap((prev) => ({
-                ...prev,
-                [chatId]: Array.from(new Set([...(prev[chatId] || []), uid])),
-              }));
+              if (chatId && uid) {
+                const timerKey = `${chatId}:${uid}`;
+                const previousTimer = typingTimersRef.current.get(timerKey);
+                if (previousTimer) window.clearTimeout(previousTimer);
+                setTypingMap((prev) => ({
+                  ...prev,
+                  [chatId]: Array.from(new Set([...(prev[chatId] || []), uid])),
+                }));
+                // Clear stale "typing..." indicators if a stop event is lost on a weak connection.
+                const timer = window.setTimeout(() => {
+                  setTypingMap((prev) => ({
+                    ...prev,
+                    [chatId]: (prev[chatId] || []).filter((id) => id !== uid),
+                  }));
+                  typingTimersRef.current.delete(timerKey);
+                }, 5000);
+                typingTimersRef.current.set(timerKey, timer);
+              }
             } else if (event === 'typing:stop') {
               const chatId = String(payload.chatId || '');
               const uid = String(payload.userId || '');
+              const timerKey = `${chatId}:${uid}`;
+              const previousTimer = typingTimersRef.current.get(timerKey);
+              if (previousTimer) window.clearTimeout(previousTimer);
+              typingTimersRef.current.delete(timerKey);
               setTypingMap((prev) => ({
                 ...prev,
                 [chatId]: (prev[chatId] || []).filter((id) => id !== uid),
