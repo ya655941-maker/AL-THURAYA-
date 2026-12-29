@@ -267,10 +267,19 @@ async function requireVerifiedAuth(req: Request, res: Response, next: NextFuncti
   next();
 }
 
+function isConfiguredAdminIdentity(user: Record<string, unknown>): boolean {
+  const configuredPhone = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE) : '';
+  const configuredEmail = String(process.env.ADMIN_GOOGLE_EMAIL || '').trim().toLowerCase();
+  const userPhone = String(user.phone || '');
+  const userEmail = String(user.google_email || '').trim().toLowerCase();
+  return (!!configuredPhone && userPhone === configuredPhone) ||
+    (!!configuredEmail && !!userEmail && userEmail === configuredEmail);
+}
+
 async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   await requireVerifiedAuth(req, res, () => {
-    if (req.auth?.user.role !== 'admin') {
-      res.status(403).json({ error: 'FORBIDDEN', message: 'صلاحيات الإدارة مطلوبة' });
+    if (req.auth?.user.role !== 'admin' || !isConfiguredAdminIdentity(req.auth.user)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'صلاحيات المدير الرئيسي مطلوبة' });
       return;
     }
     next();
@@ -666,10 +675,7 @@ async function startServer() {
 
     if (!user) {
       isNewUser = true;
-      const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-      const adminPhoneEnv = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE) : null;
-      // When ADMIN_PHONE is configured only that number becomes admin; otherwise the very first account does.
-      const role = adminPhoneEnv ? (adminPhoneEnv === phone ? 'admin' : 'user') : (Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user');
+      const role = isConfiguredAdminIdentity({ phone }) ? 'admin' : 'user';
       const userId = generateId('usr');
       const fallbackName = displayNameInput || `مستخدم ${phone.slice(-4)}`;
 
@@ -682,6 +688,11 @@ async function startServer() {
     } else if (Number(user.is_banned) === 1) {
       res.status(403).json({ error: 'ACCOUNT_BANNED', message: 'تم إيقاف هذا الحساب من قبل الإدارة' });
       return;
+    }
+
+    if (isConfiguredAdminIdentity(user)) {
+      await db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
+      user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
     }
 
     const token = generateToken();
@@ -756,8 +767,7 @@ async function startServer() {
       let isNewUser = false;
       if (!user) {
         isNewUser = true;
-        const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-        const role = !process.env.ADMIN_PHONE && Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user';
+        const role = isConfiguredAdminIdentity({ phone: `google:${verified.canonicalUid}`, google_email: verifiedEmail }) ? 'admin' : 'user';
         const userId = generateId('usr');
         const placeholderPhone = `google:${verified.canonicalUid}`;
         const fallbackName = (
@@ -813,6 +823,11 @@ async function startServer() {
           now,
           user.id
         );
+        user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
+      }
+
+      if (isConfiguredAdminIdentity(user)) {
+        await db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
         user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
       }
 
