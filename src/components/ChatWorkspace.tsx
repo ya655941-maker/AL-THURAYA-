@@ -35,6 +35,7 @@ import {
 import { t } from '../i18n/translations';
 import type { ChatMessage, ChatSummary, Language, PeerUser, UserProfile } from '../types';
 import { apiRequest, resolveApiUrl, uploadMediaFile } from '../utils/api';
+import { compressMediaForUpload } from '../utils/media-compression';
 import { computeSafetyFingerprint, decryptDirectMessage, encryptDirectMessage } from '../utils/e2ee';
 import { BrandAvatar } from './BrandMark';
 
@@ -469,7 +470,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setShowAttachMenu(false);
     setSending(true);
     try {
-      const uploaded = await uploadMediaFile(file);
+      const uploadFile = await compressMediaForUpload(file);
+      const uploaded = await uploadMediaFile(uploadFile);
       const kind = uploaded.mime.startsWith('image/')
         ? 'image'
         : uploaded.mime.startsWith('video/')
@@ -481,7 +483,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         method: 'POST',
         body: {
           type: kind,
-          content: file.name,
+          content: uploadFile.name,
           mediaUrl: uploaded.storagePath,
           mediaName: uploaded.name,
           mediaSize: uploaded.size,
