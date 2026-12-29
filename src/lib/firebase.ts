@@ -201,6 +201,57 @@ export async function consumeGoogleRedirectResult(lang: Language = 'ar'): Promis
   }
 }
 
+
+async function signInWithAndroidBridge(
+  bridge: NativeGoogleBridge,
+  lang: Language
+): Promise<UnifiedGoogleSignInResult> {
+  return await new Promise<UnifiedGoogleSignInResult>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      window.__thurayaResolveGoogleAuth = undefined;
+      reject(new GoogleSignInClientError(
+        'TIMEOUT',
+        lang === 'ar' ? 'انتهت مهلة تسجيل الدخول عبر Google' : 'Google Sign-In timed out'
+      ));
+    }, 60_000);
+
+    window.__thurayaResolveGoogleAuth = (jsonStr: string) => {
+      window.clearTimeout(timer);
+      window.__thurayaResolveGoogleAuth = undefined;
+      try {
+        const parsed = JSON.parse(jsonStr) as NativeGooglePayload;
+        if (!parsed.ok || !parsed.idToken) {
+          reject(new GoogleSignInClientError(
+            'NATIVE_GOOGLE_ERROR',
+            mapNativeGoogleError(parsed.code, parsed.error, lang)
+          ));
+          return;
+        }
+        resolve({
+          idToken: parsed.idToken,
+          email: parsed.email || '',
+          displayName: parsed.displayName || '',
+          photoUrl: parsed.photoUrl || '',
+          source: 'android',
+        });
+      } catch {
+        reject(new GoogleSignInClientError(
+          'INVALID_RESPONSE',
+          lang === 'ar' ? 'استجابة Google غير صالحة' : 'Invalid Google Sign-In response'
+        ));
+      }
+    };
+
+    try {
+      bridge.signIn!();
+    } catch (err) {
+      window.clearTimeout(timer);
+      window.__thurayaResolveGoogleAuth = undefined;
+      reject(err instanceof Error ? err : new Error('Google Sign-In launch failed'));
+    }
+  });
+}
+
 export async function signInWithGoogleUnified(lang: Language = 'ar'): Promise<UnifiedGoogleSignInResult | null> {
   // 1. Dedicated Capacitor Native Plugin (registered before WebView load)
   if (Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('ThurayaGoogleAuth')) {
@@ -220,6 +271,15 @@ export async function signInWithGoogleUnified(lang: Language = 'ar'): Promise<Un
         source: 'android',
       };
     } catch (err) {
+      const legacyBridge = typeof window !== 'undefined' ? window.ThurayaGoogleAuth : undefined;
+      if (
+        legacyBridge &&
+        typeof legacyBridge.isAvailable === 'function' &&
+        legacyBridge.isAvailable() &&
+        typeof legacyBridge.signIn === 'function'
+      ) {
+        return await signInWithAndroidBridge(legacyBridge, lang);
+      }
       if (err instanceof GoogleSignInClientError) throw err;
       const e = err as { code?: string | number; message?: string };
       throw new GoogleSignInClientError(
@@ -232,56 +292,7 @@ export async function signInWithGoogleUnified(lang: Language = 'ar'): Promise<Un
   // 2. Legacy Android WebView JavascriptInterface fallback
   const bridge = typeof window !== 'undefined' ? window.ThurayaGoogleAuth : undefined;
   if (bridge && typeof bridge.isAvailable === 'function' && bridge.isAvailable() && typeof bridge.signIn === 'function') {
-    return await new Promise<UnifiedGoogleSignInResult>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        window.__thurayaResolveGoogleAuth = undefined;
-        reject(
-          new GoogleSignInClientError(
-            'TIMEOUT',
-            lang === 'ar' ? 'انتهت مهلة تسجيل الدخول عبر Google' : 'Google Sign-In timed out'
-          )
-        );
-      }, 120_000);
-
-      window.__thurayaResolveGoogleAuth = (jsonStr: string) => {
-        window.clearTimeout(timer);
-        window.__thurayaResolveGoogleAuth = undefined;
-        try {
-          const parsed = JSON.parse(jsonStr) as NativeGooglePayload;
-          if (!parsed.ok || !parsed.idToken) {
-            reject(
-              new GoogleSignInClientError(
-                'NATIVE_GOOGLE_ERROR',
-                mapNativeGoogleError(parsed.code, parsed.error, lang)
-              )
-            );
-            return;
-          }
-          resolve({
-            idToken: parsed.idToken,
-            email: parsed.email || '',
-            displayName: parsed.displayName || '',
-            photoUrl: parsed.photoUrl || '',
-            source: 'android',
-          });
-        } catch {
-          reject(
-            new GoogleSignInClientError(
-              'INVALID_RESPONSE',
-              lang === 'ar' ? 'استجابة Google غير صالحة' : 'Invalid Google Sign-In response'
-            )
-          );
-        }
-      };
-
-      try {
-        bridge.signIn!();
-      } catch (err) {
-        window.clearTimeout(timer);
-        window.__thurayaResolveGoogleAuth = undefined;
-        reject(err instanceof Error ? err : new Error('Google Sign-In launch failed'));
-      }
-    });
+    return await signInWithAndroidBridge(bridge, lang);
   }
 
   // 3. Guard: Android APK / embedded WebView without native bridge cannot run Google Web OAuth (triggers white page / 403 disallowed_useragent)
