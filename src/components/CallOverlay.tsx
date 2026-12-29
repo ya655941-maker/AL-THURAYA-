@@ -1,8 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff } from 'lucide-react';
+import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff, Volume2, VolumeX } from 'lucide-react';
 import type { Language } from '../types';
 import { BrandAvatar } from './BrandMark';
 import { apiRequest } from '../utils/api';
+
+declare global {
+  interface Window {
+    ThurayaAudioRoute?: {
+      isAvailable: () => boolean;
+      setSpeakerphone: (enabled: boolean) => boolean;
+    };
+  }
+}
 
 export interface ActiveCallSession {
   callId: string;
@@ -36,6 +45,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [camOff, setCamOff] = useState(call.callType === 'audio');
   const [elapsed, setElapsed] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [speakerOn, setSpeakerOn] = useState(false);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -162,8 +173,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
 
     pc.ontrack = (ev) => {
-      if (remoteVideoRef.current && ev.streams[0]) {
-        remoteVideoRef.current.srcObject = ev.streams[0];
+      if (ev.streams[0]) {
+        if (remoteVideoRef.current) remoteVideoRef.current.srcObject = ev.streams[0];
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = ev.streams[0];
+          void remoteAudioRef.current.play().catch(() => {
+            setMediaError(lang === 'ar' ? 'اضغط زر مكبر الصوت لتشغيل صوت الطرف الآخر' : 'Tap speaker to enable remote audio');
+          });
+        }
       }
     };
 
@@ -201,7 +218,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   }, [call.callId]);
 
   useEffect(() => {
-    return () => cleanupMedia();
+    return () => {
+      window.ThurayaAudioRoute?.setSpeakerphone(false);
+      cleanupMedia();
+    };
   }, []);
 
   // Process incoming WebRTC signaling events with ICE queuing and answer handshaking
@@ -274,6 +294,34 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     setMicMuted(!micMuted);
   };
 
+  const toggleSpeaker = () => {
+    const next = !speakerOn;
+    const audioRoute = window.ThurayaAudioRoute;
+    if (audioRoute?.isAvailable()) {
+      const applied = audioRoute.setSpeakerphone(next);
+      if (!applied) {
+        setMediaError(lang === 'ar' ? 'تعذر تغيير مخرج الصوت' : 'Could not change audio output');
+        return;
+      }
+      setSpeakerOn(next);
+      setMediaError(null);
+      return;
+    }
+
+    const audioElement = remoteAudioRef.current;
+    const mediaWithSink = audioElement as (HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> }) | null;
+    if (mediaWithSink?.setSinkId) {
+      void mediaWithSink.setSinkId('default').then(() => {
+        setSpeakerOn(next);
+        setMediaError(null);
+      }).catch(() => {
+        setMediaError(lang === 'ar' ? 'مكبر الصوت غير مدعوم على هذا الجهاز' : 'Speaker routing is not supported on this device');
+      });
+      return;
+    }
+    setMediaError(lang === 'ar' ? 'مكبر الصوت يحتاج نسخة أندرويد المحدّثة من التطبيق' : 'Speakerphone requires the updated Android app');
+  };
+
   const toggleCam = () => {
     const tracks = localStreamRef.current?.getVideoTracks() || [];
     tracks.forEach((tr) => (tr.enabled = camOff));
@@ -325,7 +373,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </>
         ) : (
           <div className="flex flex-col items-center gap-4">
-            <audio ref={remoteVideoRef as unknown as React.RefObject<HTMLAudioElement>} autoPlay />
+            <audio ref={remoteAudioRef} autoPlay playsInline />
             <BrandAvatar src={call.peerAvatar} name={call.peerName} size="xl" />
           </div>
         )}
@@ -356,7 +404,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <>
             <button
               type="button"
-              onClick={toggleMic}
+              onClick={toggleSpeaker}
+              className={`w-14 h-14 rounded-full flex items-center justify-center ${
+                speakerOn ? 'bg-white text-slate-900' : 'bg-white/15 hover:bg-white/25'
+              }`}
+              aria-label={lang === 'ar' ? (speakerOn ? 'إيقاف مكبر الصوت' : 'تشغيل مكبر الصوت') : (speakerOn ? 'Turn speaker off' : 'Turn speaker on')}
+              title={lang === 'ar' ? 'مكبر الصوت' : 'Speaker'}
+            >
+              {speakerOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+            </button>
+            <button
+              type="button"
+              onClick={toggleMic
               className={`w-14 h-14 rounded-full flex items-center justify-center ${
                 micMuted ? 'bg-white text-slate-900' : 'bg-white/15 hover:bg-white/25'
               }`}
