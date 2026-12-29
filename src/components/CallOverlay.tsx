@@ -9,6 +9,7 @@ declare global {
     ThurayaAudioRoute?: {
       isAvailable: () => boolean;
       setSpeakerphone: (enabled: boolean) => boolean;
+      resetAudioRoute: () => void;
     };
   }
 }
@@ -219,7 +220,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   useEffect(() => {
     return () => {
-      window.ThurayaAudioRoute?.setSpeakerphone(false);
+      window.ThurayaAudioRoute?.resetAudioRoute();
       cleanupMedia();
     };
   }, []);
