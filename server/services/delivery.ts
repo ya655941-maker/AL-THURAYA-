@@ -7,13 +7,44 @@ function sandboxCodesAllowed(): boolean {
 }
 
 export interface DeliveryResult {
-  mode: 'twilio' | 'resend' | 'sandbox';
+  mode: 'textbee' | 'twilio' | 'resend' | 'sandbox';
   channel: 'sms' | 'voice' | 'email';
   delivered: boolean;
   sandboxCode?: string;
 }
 
 export async function sendSmsOtp(phone: string, code: string): Promise<DeliveryResult> {
+  // Prefer TextBee so the production app no longer depends on a Twilio trial account.
+  const textbeeKey = process.env.TEXTBEE_API_KEY?.trim();
+  const textbeeDeviceId = process.env.TEXTBEE_DEVICE_ID?.trim();
+
+  if (textbeeKey) {
+    const payload: { recipients: string[]; message: string; deviceId?: string } = {
+      recipients: [phone],
+      message: `رمز التحقق الخاص بك في تطبيق الثريا (AL THURAYA): ${code}\nصالح لمدة 5 دقائق. لا تشاركه مع أي شخص.`,
+    };
+    if (textbeeDeviceId) payload.deviceId = textbeeDeviceId;
+
+    const resp = await fetch('https://api.textbee.dev/api/v1/gateway/send-sms', {
+      method: 'POST',
+      headers: {
+        'x-api-key': textbeeKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!resp.ok) {
+      const errText = (await resp.text()).slice(0, 500);
+      throw new Error(`فشل إرسال رمز SMS عبر TextBee (${resp.status}): ${errText}`);
+    }
+    const result = await resp.json().catch(() => null) as { data?: { success?: boolean; message?: string } } | null;
+    if (result?.data?.success === false) {
+      throw new Error(result.data.message || 'رفض TextBee طلب إرسال رسالة التحقق.');
+    }
+    return { mode: 'textbee', channel: 'sms', delivered: true };
+  }
+
   const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
   const token = process.env.TWILIO_AUTH_TOKEN?.trim();
   const from = process.env.TWILIO_PHONE_NUMBER?.trim();
@@ -40,10 +71,8 @@ export async function sendSmsOtp(phone: string, code: string): Promise<DeliveryR
     return { mode: 'twilio', channel: 'sms', delivered: true };
   }
 
-  // Without an SMS provider the code is returned to the caller only when
-  // sandboxCodesAllowed(); production servers need real Twilio credentials.
   if (!sandboxCodesAllowed()) {
-    throw new Error('خدمة إرسال SMS غير مهيأة. اضبط TWILIO_ACCOUNT_SID وTWILIO_AUTH_TOKEN وTWILIO_PHONE_NUMBER قبل تشغيل تسجيل الهاتف في الإنتاج.');
+    throw new Error('خدمة إرسال SMS غير مهيأة. اضبط TEXTBEE_API_KEY وTEXTBEE_DEVICE_ID على السيرفر، أو بيانات Twilio.');
   }
   return {
     mode: 'sandbox',
