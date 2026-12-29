@@ -87,7 +87,7 @@ jobs:
 
       - name: Build web assets
         env:
-          VITE_API_ORIGIN: ${{ inputs.api_origin || vars.VITE_API_ORIGIN || '' }}
+          VITE_API_ORIGIN: ${{ inputs.api_origin || vars.VITE_API_ORIGIN || 'https://thuraya.vornixhost.com' }}
           VITE_FCM_ENABLED: ${{ env.HAS_FIREBASE }}
         run: |
           if [ -z "$VITE_API_ORIGIN" ]; then
