@@ -232,11 +232,16 @@ async function resolveAuthSession(req: Request): Promise<SessionContext | null> 
 
   await db.prepare('UPDATE sessions SET last_active_at = ? WHERE id = ?').run(Date.now(), row.session_id);
 
+  const effectiveUser = {
+    ...user,
+    role: user.role === 'admin' && isConfiguredAdminIdentity(user) ? 'admin' : 'user',
+  };
+
   return {
     sessionId: row.session_id,
     userId: row.user_id,
     isVerified2fa: row.is_verified_2fa === 1,
-    user,
+    user: effectiveUser,
   };
 }
 
