@@ -528,6 +528,7 @@ async function startServer() {
 
   // Health endpoint
   app.get('/api/health', asyncHandler(async (_req, res) => {
+    const textbeeReady = Boolean(process.env.TEXTBEE_API_KEY?.trim());
     const twilioReady = Boolean(
       process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER
     );
@@ -551,7 +552,7 @@ async function startServer() {
       database: isLocalMode ? 'local-sqlite' : 'supabase-postgres',
       attachments: isLocalMode ? 'local-private-signed' : 'supabase-private',
       mode: isLocalMode ? 'free-local' : 'supabase',
-      smsMode: twilioReady ? 'twilio' : 'sandbox',
+      smsMode: textbeeReady ? 'textbee' : twilioReady ? 'twilio' : 'sandbox',
       voiceMode: twilioReady ? 'twilio' : 'sandbox',
       emailMode: process.env.RESEND_API_KEY ? 'resend' : 'sandbox',
       googleSignInReady: Boolean(process.env.GOOGLE_WEB_CLIENT_ID?.trim() || process.env.GOOGLE_CLIENT_ID?.trim()),
