@@ -46,6 +46,9 @@ async function compressVideo(file: File): Promise<File> {
   if (!capture) return file;
 
   const objectUrl = URL.createObjectURL(file);
+  let activeStream: MediaStream | null = null;
+  let activeRecorder: MediaRecorder | null = null;
+  let stopTimer: number | null = null;
   try {
     video.preload = 'auto';
     video.playsInline = true;
@@ -57,6 +60,7 @@ async function compressVideo(file: File): Promise<File> {
     });
 
     const stream = capture.call(video);
+    activeStream = stream;
     if (!stream.getVideoTracks().length) return file;
     const supportedType = [
       'video/webm;codecs=vp9,opus',
@@ -73,6 +77,7 @@ async function compressVideo(file: File): Promise<File> {
       videoBitsPerSecond: VIDEO_TARGET_BITRATE,
       audioBitsPerSecond: 96_000,
     });
+    activeRecorder = recorder;
     const chunks: Blob[] = [];
     const result = new Promise<Blob>((resolve, reject) => {
       recorder.ondataavailable = (event) => {
@@ -86,16 +91,20 @@ async function compressVideo(file: File): Promise<File> {
       if (recorder.state !== 'inactive') recorder.stop();
     };
     recorder.start(1000);
+    stopTimer = window.setTimeout(() => {
+      if (recorder.state !== 'inactive') recorder.stop();
+    }, 180_000);
     await video.play();
-    await result;
-    stream.getTracks().forEach((track) => track.stop());
-    const blob = new Blob(chunks, { type: supportedType });
+    const blob = await result;
     if (!blob.size || blob.size >= file.size) return file;
     const baseName = file.name.replace(/\.[^.]+$/, '') || 'video';
     return new File([blob], `${baseName}.webm`, { type: supportedType, lastModified: Date.now() });
   } catch {
     return file;
   } finally {
+    if (stopTimer !== null) window.clearTimeout(stopTimer);
+    if (activeRecorder && activeRecorder.state !== 'inactive') activeRecorder.stop();
+    activeStream?.getTracks().forEach((track) => track.stop());
     video.pause();
     video.removeAttribute('src');
     video.load();
