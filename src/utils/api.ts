@@ -201,6 +201,7 @@ export async function apiRequest<T = Record<string, unknown>>(
   options: {
     method?: string;
     body?: unknown;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -214,19 +215,29 @@ export async function apiRequest<T = Record<string, unknown>>(
   }
 
   let resp: Response;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller && options.timeoutMs && options.timeoutMs > 0
+    ? window.setTimeout(() => controller.abort(), options.timeoutMs)
+    : null;
   try {
     resp = await fetch(resolveApiUrl(path), {
       method: options.method || 'GET',
       headers,
       credentials: 'include',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller?.signal,
     });
   } catch {
+    if (controller?.signal.aborted) {
+      throw new ApiError(408, 'REQUEST_TIMEOUT', 'تأخر رد الخادم. تحقق من الاتصال وحاول مرة أخرى.');
+    }
     throw new ApiError(
       0,
       'SERVER_UNREACHABLE',
       'تعذر الاتصال بالخادم الخلفي. تأكد من الإنترنت أو اضبط رابط الخادم أسفل الشاشة.'
     );
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
   }
 
   const text = await resp.text();

@@ -810,7 +810,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     type="text"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder={lang === 'ar' ? 'مثال: أحمد المنصور' : 'e.g. Ahmad Al-Mansoor'}
+                    placeholder={lang === 'ar' ? 'أدخل الاسم' : 'Enter your name'}
                     className="w-full min-h-[46px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
                   />
                 </div>

@@ -127,7 +127,7 @@ export default function App() {
       twoFaMethods?: TwoFaMethods;
       periodicPinDue?: boolean;
       user: UserProfile & { hasRecoveryEmail?: boolean };
-    }>('/api/auth/me')
+    }>('/api/auth/me', { timeoutMs: 10000 })
       .then((res) => {
         if (res.requires2FA) {
           setRequires2FA(true);
