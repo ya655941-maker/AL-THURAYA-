@@ -24,6 +24,7 @@ export default defineConfig(() => {
           start_url: '/',
           scope: '/',
           icons: [
+            { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
             {
               src: '/pwa-192x192.png',
               sizes: '192x192',
