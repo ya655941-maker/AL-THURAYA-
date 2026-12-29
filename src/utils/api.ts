@@ -227,7 +227,7 @@ export async function apiRequest<T = Record<string, unknown>>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller?.signal,
     });
-  } catch (error) {
+  } catch {
     if (controller?.signal.aborted) {
       throw new ApiError(408, 'REQUEST_TIMEOUT', 'تأخر رد الخادم. تحقق من الاتصال وحاول مرة أخرى.');
     }
