@@ -554,10 +554,45 @@ export default function App() {
     );
   }
 
+  // Dedicated admin URL: the server still authorizes every admin API request.
+  if (window.location.pathname === '/admin') {
+    if (user.role !== 'admin') {
+      return (
+        <div dir={lang === 'ar' ? 'rtl' : 'ltr'} className="min-h-screen bg-[#0B1114] text-white flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-2xl bg-[#121B20] border border-slate-800 p-6 text-center space-y-4">
+            <Shield className="w-10 h-10 mx-auto text-amber-400" />
+            <h1 className="text-lg font-bold">{lang === 'ar' ? 'غير مصرح بالدخول' : 'Access denied'}</h1>
+            <p className="text-sm text-slate-400">{lang === 'ar' ? 'هذه الصفحة مخصصة لمدير الثريا فقط.' : 'This page is reserved for the AL-THURAYA administrator.'}</p>
+            <button type="button" onClick={() => window.location.assign('/')} className="min-h-[44px] px-5 rounded-xl bg-[#0D5C54] text-white text-sm font-semibold">
+              {lang === 'ar' ? 'العودة للتطبيق' : 'Return to app'}
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div dir={lang === 'ar' ? 'rtl' : 'ltr'} className="min-h-screen bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100 flex flex-col">
+        <header className="min-h-16 shrink-0 flex items-center justify-between gap-3 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121B20]">
+          <div className="flex items-center gap-3">
+            <AppLogo className="w-9 h-9" />
+            <div>
+              <h1 className="font-bold">{lang === 'ar' ? 'إدارة الثريا' : 'AL-THURAYA Admin'}</h1>
+              <p className="text-xs text-slate-500">{lang === 'ar' ? 'لوحة تحكم المدير' : 'Administrator dashboard'}</p>
+            </div>
+          </div>
+          <button type="button" onClick={() => window.location.assign('/')} className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium">
+            {lang === 'ar' ? 'العودة للتطبيق' : 'Back to app'}
+          </button>
+        </header>
+        <AdminConsole lang={lang} />
+      </div>
+    );
+  }
+
   const totalUnread = chats.reduce((sum, c) => sum + (c.isArchived ? 0 : c.unreadCount), 0);
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col md:flex-row bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100">
+    <div className="h-[100dvh] w-screen overflow-hidden flex flex-col md:flex-row bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100">
       {isAppLocked && appLockHash && (
         <AppLockGate
           lang={lang}
@@ -722,7 +757,7 @@ export default function App() {
 
       {/* Mobile Bottom Navigation Bar (<= 15% viewport height) */}
       {!(activeTab === 'chats' && activeChatId) && (
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
+        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[calc(4rem+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
           {(
             [
               ['chats', MessageSquare, dict.chats, totalUnread],

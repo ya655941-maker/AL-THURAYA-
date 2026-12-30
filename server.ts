@@ -277,6 +277,11 @@ function isConfiguredAdminIdentity(user: Record<string, unknown>): boolean {
   const configuredEmail = String(process.env.ADMIN_GOOGLE_EMAIL || '').trim().toLowerCase();
   const userPhone = String(user.phone || '');
   const userEmail = String(user.google_email || '').trim().toLowerCase();
+  // If both identifiers are configured, require both to match the same account.
+  // This prevents accidentally granting admin access to two different people.
+  if (configuredPhone && configuredEmail) {
+    return userPhone === configuredPhone && !!userEmail && userEmail === configuredEmail;
+  }
   return (!!configuredPhone && userPhone === configuredPhone) ||
     (!!configuredEmail && !!userEmail && userEmail === configuredEmail);
 }

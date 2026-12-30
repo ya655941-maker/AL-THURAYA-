@@ -2,7 +2,7 @@ name: Build AL THURAYA Android APK
 
 on:
   push:
-    branches: [main, add-thuraya-android-source-and-apk-workflow, appjet]
+    branches: [main, add-thuraya-android-source-and-apk-workflow, appjet, security-mobile-admin-20261231]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -54,6 +54,12 @@ jobs:
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
+
+      - name: Type-check application
+        run: npm run lint
+
+      - name: Run automated tests
+        run: npm test
 
       - name: Build web assets
         env:
