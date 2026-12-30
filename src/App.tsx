@@ -592,7 +592,7 @@ export default function App() {
   const totalUnread = chats.reduce((sum, c) => sum + (c.isArchived ? 0 : c.unreadCount), 0);
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col md:flex-row bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100">
+    <div className="h-[100dvh] w-screen overflow-hidden flex flex-col md:flex-row bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100">
       {isAppLocked && appLockHash && (
         <AppLockGate
           lang={lang}
