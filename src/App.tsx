@@ -722,7 +722,7 @@ export default function App() {
 
       {/* Mobile Bottom Navigation Bar (<= 15% viewport height) */}
       {!(activeTab === 'chats' && activeChatId) && (
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
+        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[calc(4rem+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
           {(
             [
               ['chats', MessageSquare, dict.chats, totalUnread],
