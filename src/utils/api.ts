@@ -1,9 +1,12 @@
 // Backend origin resolution:
 // 1. Explicit build-time VITE_API_ORIGIN if set.
-// 2. Saved custom server URL in localStorage (non-secret URL setting for APK users).
-// 3. When packaged inside a Capacitor/AppMama/Android WebView, fall back to DEFAULT_APK_BACKEND_ORIGIN.
-// 4. On normal web/PWA hosts, use same-origin ('').
-export const DEFAULT_APK_BACKEND_ORIGIN = 'https://thuraya.vornixhost.com';
+// 2. Inside the native APK shell only: a saved custom server URL (advanced
+//    self-hosting), otherwise DEFAULT_APK_BACKEND_ORIGIN.
+// 3. On normal web/PWA hosts: ALWAYS same-origin (''). A stale saved URL in
+//    the browser (e.g. from an old deployment) must never hijack the public
+//    web app — it is purged on sight. This was the root cause of the broken
+//    althuraya.xyz/web experience ("cannot reach backend" at boot).
+export const DEFAULT_APK_BACKEND_ORIGIN = 'https://althuraya.xyz';
 const SERVER_URL_STORAGE_KEY = 'thuraya_server_url';
 
 const ARABIC_INDIC_MAP: Record<string, string> = {
@@ -22,7 +25,10 @@ export function isNativeApkShell(): boolean {
   const { protocol, hostname, port } = window.location;
   if (protocol === 'capacitor:' || protocol === 'ionic:' || protocol === 'file:') return true;
   if (hostname === 'appassets.androidplatform.net') return true;
-  if ((hostname === 'localhost' || hostname === '127.0.0.1') && port !== '3000') return true;
+  // Capacitor Android serves the app from https://localhost (no port);
+  // a browser on localhost:<dev-port> is a web origin and must stay same-origin.
+  if ((hostname === 'localhost' || hostname === '127.0.0.1') && port === '') return true;
+  if ((hostname === 'localhost' || hostname === '127.0.0.1') && port === '8080') return true;
   return false;
 }
 
@@ -60,12 +66,19 @@ function detectApiOrigin(): string {
   const envOrigin = normalizeServerUrl(import.meta.env.VITE_API_ORIGIN || '');
   if (envOrigin) return envOrigin;
 
-  const saved = getSavedServerUrl();
-  if (saved) return saved;
-
   if (isNativeApkShell()) {
+    const saved = getSavedServerUrl();
+    if (saved) return saved;
     return DEFAULT_APK_BACKEND_ORIGIN;
   }
+
+  // Web/PWA: purge any stale saved backend URL so it can never override the
+  // same-origin API again (self-healing for browsers poisoned by old builds).
+  try {
+    if (window.localStorage.getItem(SERVER_URL_STORAGE_KEY)) {
+      window.localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+    }
+  } catch { /* storage unavailable */ }
   return '';
 }
 
@@ -201,7 +214,6 @@ export async function apiRequest<T = Record<string, unknown>>(
   options: {
     method?: string;
     body?: unknown;
-    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -215,29 +227,19 @@ export async function apiRequest<T = Record<string, unknown>>(
   }
 
   let resp: Response;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutId = controller && options.timeoutMs && options.timeoutMs > 0
-    ? window.setTimeout(() => controller.abort(), options.timeoutMs)
-    : null;
   try {
     resp = await fetch(resolveApiUrl(path), {
       method: options.method || 'GET',
       headers,
       credentials: 'include',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: controller?.signal,
     });
   } catch {
-    if (controller?.signal.aborted) {
-      throw new ApiError(408, 'REQUEST_TIMEOUT', 'تأخر رد الخادم. تحقق من الاتصال وحاول مرة أخرى.');
-    }
     throw new ApiError(
       0,
       'SERVER_UNREACHABLE',
-      'تعذر الاتصال بالخادم الخلفي. تأكد من الإنترنت أو اضبط رابط الخادم أسفل الشاشة.'
+      'تعذر الاتصال بالخادم. تحقق من اتصالك بالإنترنت ثم حاول مجدداً — سيتم الاتصال تلقائياً عند عودة الشبكة.'
     );
-  } finally {
-    if (timeoutId !== null) window.clearTimeout(timeoutId);
   }
 
   const text = await resp.text();
@@ -253,7 +255,7 @@ export async function apiRequest<T = Record<string, unknown>>(
   if (!resp.ok || (!parsedAsJson && text.trim().startsWith('<'))) {
     const isHtmlOr404 = !parsedAsJson || resp.status === 404;
     const defaultMsg = isHtmlOr404
-      ? 'الخادم غير متاح أو الرابط غير منشور (404). اضغط "إعداد الخادم" أسفل الشاشة لإدخال رابط خادم شغّال.'
+      ? 'الخادم غير متاح مؤقتاً (404). تحقق من اتصالك بالإنترنت وحاول مجدداً بعد قليل.'
       : `Request failed (${resp.status})`;
     throw new ApiError(
       resp.status,

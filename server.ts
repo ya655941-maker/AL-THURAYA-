@@ -18,9 +18,13 @@ import {
   ensureLocalSessionSecret,
   isLocalMode,
 } from './server/db.ts';
+import { getAppSetting } from './server/admin/settings.ts';
+import { registerControlRoutes, registerAdminStatic } from './server/admin/routes.ts';
+import { registerAuthorityRoutes } from './server/authority/routes.ts';
 import { checkAttachmentStorage, deletePrivateAttachments, deleteUserAttachments, LOCAL_UPLOAD_DIR, signAttachmentIfStored, uploadPrivateAttachment, verifyLocalAttachmentUrl } from './server/storage.ts';
 import { isPushConfigured, registerPushToken, sendPushInBackground, unregisterPushToken } from './server/push.ts';
-import { buildIceServers } from './server/ice.ts';
+import { getVapidPublicKey, isWebPushConfigured, subscribeWebPush, unsubscribeWebPush } from './server/webpush.ts';
+import { buildIceServers, buildIceConfig } from './server/ice.ts';
 import { ownedAttachmentKey } from './server/storage-paths.ts';
 import {
   buildOtpAuthUri,
@@ -39,15 +43,18 @@ import {
   verifySecret,
   verifyTotpCode,
 } from './server/crypto.ts';
-import { sendRecoveryEmail, sendSmsOtp, sendVoiceOtp } from './server/services/delivery.ts';
+import { isInfobipSmsConfigured, isInfobipVoiceConfigured, isSmsToConfigured, isTextbeeConfigured, sendRecoveryEmail, sendSmsOtp, sendVerifyOtp, sendVoiceOtp } from './server/services/delivery.ts';
+import { checkTwilioVerification, isTwilioVerifyConfigured } from './server/services/twilioVerify.ts';
 import { GoogleAuthVerifyError, verifyGoogleOrFirebaseIdToken } from './server/googleAuth.ts';
 import {
   authenticateRealtimeRequest,
   broadcastToUser,
+  cancelPendingCall,
   disconnectSessionSockets,
   dispatchRealtimeEvent,
   getActiveConnectionsCount,
   getOnlineUserIds,
+  getPendingCallForUser,
   issueWsTicket,
   registerRealtimeStream,
   setupWebSocketServer,
@@ -232,16 +239,11 @@ async function resolveAuthSession(req: Request): Promise<SessionContext | null> 
 
   await db.prepare('UPDATE sessions SET last_active_at = ? WHERE id = ?').run(Date.now(), row.session_id);
 
-  const effectiveUser = {
-    ...user,
-    role: user.role === 'admin' && isConfiguredAdminIdentity(user) ? 'admin' : 'user',
-  };
-
   return {
     sessionId: row.session_id,
     userId: row.user_id,
     isVerified2fa: row.is_verified_2fa === 1,
-    user: effectiveUser,
+    user,
   };
 }
 
@@ -272,18 +274,9 @@ async function requireVerifiedAuth(req: Request, res: Response, next: NextFuncti
   next();
 }
 
-function isConfiguredAdminIdentity(user: Record<string, unknown>): boolean {
-  const configuredPhone = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE) : '';
-  const configuredEmail = String(process.env.ADMIN_GOOGLE_EMAIL || '').trim().toLowerCase();
-  const userPhone = String(user.phone || '');
-  const userEmail = String(user.google_email || '').trim().toLowerCase();
-  return (!!configuredPhone && userPhone === configuredPhone) ||
-    (!!configuredEmail && !!userEmail && userEmail === configuredEmail);
-}
-
 async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
   await requireVerifiedAuth(req, res, () => {
-    if (req.auth?.user.role !== 'admin' || !isConfiguredAdminIdentity(req.auth.user)) {
+    if (req.auth?.user.role !== 'admin') {
       res.status(403).json({ error: 'FORBIDDEN', message: 'صلاحيات الإدارة مطلوبة' });
       return;
     }
@@ -330,7 +323,8 @@ async function projectUserForViewer(target: Record<string, unknown>, viewerId: s
     lastSeenAt: canSee(target.privacy_last_seen) ? Number(target.last_seen_at || 0) : null,
     publicKeyJwk: target.public_key_jwk ? String(target.public_key_jwk) : null,
     privacyGroups: String(target.privacy_groups || 'everyone'),
-    isOnline: canSee(target.privacy_last_seen) ? getOnlineUserIds().includes(targetId) : false,
+    privacyOnline: String(target.privacy_online || target.privacy_last_seen || 'everyone'),
+    isOnline: canSee(target.privacy_online ?? target.privacy_last_seen) ? getOnlineUserIds().includes(targetId) : false,
   };
 }
 
@@ -349,21 +343,52 @@ async function formatMessageRow(row: Record<string, unknown>, viewerId: string) 
     .prepare('SELECT user_id, delivered_at, read_at FROM message_receipts WHERE message_id = ?')
     .all(msgId) as Array<{ user_id: string; delivered_at: number | null; read_at: number | null }>;
 
+  let reactionRows: Array<{ emoji: string; user_id: string }> = [];
+  try {
+    reactionRows = await db.prepare('SELECT emoji, user_id FROM message_reactions WHERE message_id = ?').all(msgId) as Array<{ emoji: string; user_id: string }>;
+  } catch { reactionRows = []; }
+  const reactionMap = new Map<string, { emoji: string; count: number; mine: boolean }>();
+  for (const r of reactionRows) {
+    const cur = reactionMap.get(r.emoji) || { emoji: r.emoji, count: 0, mine: false };
+    cur.count += 1;
+    if (r.user_id === viewerId) cur.mine = true;
+    reactionMap.set(r.emoji, cur);
+  }
+
   let replyPreview: Record<string, unknown> | null = null;
   if (row.reply_to_id) {
     const r = await db
       .prepare(
-        `SELECT m.id, m.content, m.type, m.deleted_for_all, u.display_name AS sender_name
+        `SELECT m.id, m.content, m.type, m.is_encrypted, m.deleted_for_all, m.sender_id, u.display_name AS sender_name
          FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ? AND m.chat_id = ?`
       )
       .get(row.reply_to_id, row.chat_id);
     if (r) {
       replyPreview = {
         id: r.id,
+        senderId: r.sender_id,
+        isEncrypted: Number(r.is_encrypted) === 1,
         content: Number(r.deleted_for_all) === 1 ? 'تم حذف الرسالة' : r.content,
         type: r.type,
         senderName: r.sender_name,
       };
+    }
+  }
+
+  let senderAvatarUrl = '';
+  if (String(row.sender_id) === viewerId) {
+    senderAvatarUrl = await signAttachmentIfStored(row.sender_avatar);
+  } else {
+    const srow = await db.prepare('SELECT privacy_avatar FROM users WHERE id = ?').get(row.sender_id) as { privacy_avatar?: string } | undefined;
+    const avSetting = String(srow?.privacy_avatar || 'everyone');
+    const avVisible = avSetting === 'everyone' || (avSetting === 'contacts' && await hasSharedChat(viewerId, String(row.sender_id)));
+    senderAvatarUrl = avVisible && !(await isBlockedBetween(viewerId, String(row.sender_id))) ? await signAttachmentIfStored(row.sender_avatar) : '';
+  }
+  let receiptsOut = receipts.filter((rc) => rc.user_id !== viewerId || row.sender_id !== viewerId);
+  if (String(row.sender_id) === viewerId) {
+    const vrow = await db.prepare('SELECT read_receipts_enabled FROM users WHERE id = ?').get(viewerId) as { read_receipts_enabled?: number } | undefined;
+    if (vrow && Number(vrow.read_receipts_enabled) === 0) {
+      receiptsOut = receiptsOut.map((rc) => ({ ...rc, read_at: null }));
     }
   }
 
@@ -372,17 +397,20 @@ async function formatMessageRow(row: Record<string, unknown>, viewerId: string) 
     chatId: row.chat_id,
     senderId: row.sender_id,
     senderName: row.sender_name,
-    senderAvatar: await signAttachmentIfStored(row.sender_avatar),
+    senderAvatar: senderAvatarUrl,
     replyToId: row.reply_to_id || null,
     replyPreview,
     forwardedFromId: row.forwarded_from_id || null,
     type: row.type,
     content: Number(row.deleted_for_all) === 1 ? '' : row.content,
     isEncrypted: Number(row.is_encrypted) === 1,
-    mediaUrl: Number(row.deleted_for_all) === 1 ? '' : await signAttachmentIfStored(row.media_url),
+    mediaUrl: Number(row.deleted_for_all) === 1 || row.media_deleted_at ? '' : await signAttachmentIfStored(row.media_url),
     mediaName: row.media_name,
     mediaSize: Number(row.media_size || 0),
     mediaMime: row.media_mime,
+    mediaDeleted: row.media_deleted_at ? Number(row.media_deleted_at) : null,
+    mediaExpiresAt: row.media_expires_at ? Number(row.media_expires_at) : null,
+    clientId: row.client_id || null,
     lat: row.lat,
     lng: row.lng,
     locationLabel: row.location_label,
@@ -390,14 +418,119 @@ async function formatMessageRow(row: Record<string, unknown>, viewerId: string) 
     deletedForAll: Number(row.deleted_for_all) === 1,
     createdAt: Number(row.created_at),
     editedAt: row.edited_at ? Number(row.edited_at) : null,
-    receipts: receipts.filter((rc) => rc.user_id !== viewerId || row.sender_id !== viewerId),
+    receipts: receiptsOut,
+    reactions: [...reactionMap.values()],
+    senderBadge: await (async () => {
+      try {
+        const b = await db.prepare(
+          "SELECT badge_type, label_ar, label_en, description_ar, description_en, color_hex, icon_key, version, updated_at FROM verified_badges WHERE user_id = ? AND status = 'active'"
+        ).get(row.sender_id) as Record<string, unknown> | undefined;
+        return b ? {
+          badgeType: b.badge_type, labelAr: b.label_ar, labelEn: b.label_en,
+          descriptionAr: b.description_ar, descriptionEn: b.description_en,
+          colorHex: b.color_hex, iconKey: b.icon_key,
+          version: Number(b.version || 1), updatedAt: Number(b.updated_at || 0),
+        } : null;
+      } catch { return null; }
+    })(),
   };
+}
+
+
+async function ensurePublicDevSchema(): Promise<void> {
+  const addCols = async (table: string, cols: Array<[string, string]>) => {
+    const existing = await db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    const names = new Set(existing.map((c) => String(c.name)));
+    for (const [col, def] of cols) {
+      if (!names.has(col)) await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run();
+    }
+  };
+  await addCols('users', [
+    ['privacy_online', "TEXT NOT NULL DEFAULT 'everyone'"],
+    ['read_receipts_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+    ['typing_visibility', 'INTEGER NOT NULL DEFAULT 1'],
+    ['voice_indicator_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+    ['notif_groups', 'INTEGER NOT NULL DEFAULT 1'],
+  ]);
+  await addCols('messages', [
+    ['client_id', 'TEXT'],
+    ['deleted_at', 'BIGINT'],
+    ['media_expires_at', 'BIGINT'],
+    ['media_deleted_at', 'BIGINT'],
+  ]);
+  await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sender_client ON messages(sender_id, client_id)').run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS media_download_acks (
+     message_id TEXT NOT NULL, user_id TEXT NOT NULL, acked_at BIGINT NOT NULL,
+     PRIMARY KEY (message_id, user_id))`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS message_reactions (
+     message_id TEXT NOT NULL, user_id TEXT NOT NULL, emoji TEXT NOT NULL, created_at BIGINT NOT NULL,
+     PRIMARY KEY (message_id, user_id, emoji))`).run();
+}
+
+async function mediaRetentionDays(): Promise<number> {
+  try {
+    const v = await getAppSetting<number>('media_retention_days', Number(process.env.MEDIA_RETENTION_DAYS || 7));
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= 1 && n <= 3650) return Math.trunc(n);
+  } catch { /* fall through to env/default */ }
+  const envN = Number(process.env.MEDIA_RETENTION_DAYS || 7);
+  return Number.isFinite(envN) && envN >= 1 ? Math.trunc(envN) : 7;
+}
+
+/**
+ * Deletes temporary media copies once every recipient device has acknowledged
+ * the download, or once the retention TTL expired. Runs after each ack and
+ * periodically. Never touches rows still referenced by live statuses.
+ */
+async function tryCleanupDeliveredMedia(): Promise<number> {
+  let deletedKeys = 0;
+  try {
+    const now = Date.now();
+    const rows = await db.prepare(
+      `SELECT DISTINCT media_url FROM messages
+       WHERE media_url IS NOT NULL AND media_url <> '' AND deleted_for_all = 0 AND media_deleted_at IS NULL`,
+    ).all() as Array<{ media_url: string }>;
+    for (const r of rows) {
+      const key = String(r.media_url);
+      const msgs = await db.prepare(
+        'SELECT id, chat_id, sender_id, media_expires_at FROM messages WHERE media_url = ? AND deleted_for_all = 0 AND media_deleted_at IS NULL',
+      ).all(key) as Array<{ id: string; chat_id: string; sender_id: string; media_expires_at: number | null }>;
+      let eligible = msgs.length > 0;
+      for (const m of msgs) {
+        if (m.media_expires_at != null && Number(m.media_expires_at) <= now) continue;
+        const memberCnt = Number(((await db.prepare('SELECT COUNT(*) AS cnt FROM chat_members WHERE chat_id = ?').get(m.chat_id)) as { cnt: number }).cnt);
+        const ackCnt = Number(((await db.prepare('SELECT COUNT(*) AS cnt FROM media_download_acks WHERE message_id = ?').get(m.id)) as { cnt: number }).cnt);
+        if (memberCnt < 2 || ackCnt < memberCnt - 1) { eligible = false; break; }
+      }
+      if (!eligible) continue;
+      const statusRef = await db.prepare('SELECT 1 AS one FROM statuses WHERE media_url = ? AND expires_at > ? LIMIT 1').get(key, now).catch(() => undefined);
+      if (statusRef) continue;
+      await deletePrivateAttachments([key]);
+      const upd = await db.prepare('UPDATE messages SET media_deleted_at = ? WHERE media_url = ? AND media_deleted_at IS NULL').run(now, key) as { changes?: number };
+      if (Number(upd?.changes || 0) > 0) deletedKeys++;
+    }
+  } catch (err) {
+    console.error('[media-retention] cleanup failed:', (err as Error).message);
+  }
+  return deletedKeys;
+}
+
+async function signAvatarForViewer(userRow: Record<string, unknown>, viewerId: string): Promise<string> {
+  const ownerId = String(userRow.id || '');
+  if (!ownerId || ownerId === viewerId) return signAttachmentIfStored(userRow.avatar_url);
+  const setting = String(userRow.privacy_avatar || 'everyone');
+  if (setting === 'nobody') return '';
+  if (setting === 'contacts' && !(await hasSharedChat(viewerId, ownerId))) return '';
+  if (await isBlockedBetween(viewerId, ownerId)) return '';
+  return signAttachmentIfStored(userRow.avatar_url);
 }
 
 async function startServer() {
   // Free local mode generates and persists its own secret on first boot;
   // Supabase/production deployments keep requiring an explicit secret.
   ensureLocalSessionSecret();
+  await ensurePublicDevSchema().catch((e) => console.error('[schema] ensurePublicDevSchema failed:', (e as Error).message));
+  void tryCleanupDeliveredMedia();
   if (process.env.NODE_ENV === 'production' && (process.env.SESSION_SECRET?.trim().length || 0) < 32) {
     throw new Error('Production requires a SESSION_SECRET with at least 32 characters.');
   }
@@ -528,10 +661,13 @@ async function startServer() {
 
   // Health endpoint
   app.get('/api/health', asyncHandler(async (_req, res) => {
-    const textbeeReady = Boolean(process.env.TEXTBEE_API_KEY?.trim());
     const twilioReady = Boolean(
       process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER
     );
+    const infobipSmsReady = isInfobipSmsConfigured();
+    const smsToReady = isSmsToConfigured();
+    const textbeeReady = isTextbeeConfigured();
+    const infobipVoiceReady = isInfobipVoiceConfigured();
     try {
       await db.healthCheck();
       await checkAttachmentStorage();
@@ -552,21 +688,129 @@ async function startServer() {
       database: isLocalMode ? 'local-sqlite' : 'supabase-postgres',
       attachments: isLocalMode ? 'local-private-signed' : 'supabase-private',
       mode: isLocalMode ? 'free-local' : 'supabase',
-      smsMode: textbeeReady ? 'textbee' : twilioReady ? 'twilio' : 'sandbox',
-      voiceMode: twilioReady ? 'twilio' : 'sandbox',
+      smsMode: isTwilioVerifyConfigured() ? 'twilio-verify' : textbeeReady ? 'textbee' : smsToReady ? 'smsto' : infobipSmsReady ? 'infobip' : twilioReady ? 'twilio' : 'sandbox',
+      voiceMode: twilioReady || isTwilioVerifyConfigured() ? 'twilio' : infobipVoiceReady ? 'infobip' : 'sandbox',
+      twilioVerifyConfigured: isTwilioVerifyConfigured(),
+      smsToConfigured: isSmsToConfigured(),
+      textbeeConfigured: isTextbeeConfigured(),
       emailMode: process.env.RESEND_API_KEY ? 'resend' : 'sandbox',
-      googleSignInReady: Boolean(process.env.GOOGLE_WEB_CLIENT_ID?.trim() || process.env.GOOGLE_CLIENT_ID?.trim()),
     });
+  }));
+
+  // Latest Android release manifest (public). The installed APK polls this
+  // endpoint on launch/resume and prompts the user when a newer build exists.
+  // Update app-update.json (versionCode/versionName/apkUrl) for every APK release;
+  // keep it in sync with android/app/build.gradle defaults.
+  const APP_UPDATE_MANIFEST_CANDIDATES = [
+    process.env.APP_UPDATE_MANIFEST_PATH,
+    path.resolve(process.cwd(), 'app-update.json'),
+    '/var/lib/althuraya/app-update.json',
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  const FALLBACK_APP_UPDATE = {
+    versionCode: 7,
+    versionName: '1.2.3',
+    apkUrl: '/al-thuraya.apk?v=7',
+    mandatory: false,
+    minSupportedVersionCode: 1,
+    publishedAt: '2026-12-29',
+    releaseNotes: { ar: [] as string[], en: [] as string[] },
+  };
+  app.get('/api/app/version', asyncHandler(async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    for (const manifestPath of APP_UPDATE_MANIFEST_CANDIDATES) {
+      try {
+        if (!fs.existsSync(manifestPath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+        const versionCode = Number(parsed.versionCode);
+        if (!Number.isFinite(versionCode) || versionCode <= 0) continue;
+        res.json({
+          versionCode,
+          versionName: String(parsed.versionName || FALLBACK_APP_UPDATE.versionName),
+          apkUrl: String(parsed.apkUrl || FALLBACK_APP_UPDATE.apkUrl),
+          mandatory: parsed.mandatory === true,
+          minSupportedVersionCode: Number(parsed.minSupportedVersionCode || 1),
+          publishedAt: String(parsed.publishedAt || ''),
+        });
+        return;
+      } catch { /* try the next candidate / fallback below */ }
+    }
+    res.json(FALLBACK_APP_UPDATE);
+  }));
+
+  app.get('/api/app/latest', asyncHandler(async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    for (const manifestPath of APP_UPDATE_MANIFEST_CANDIDATES) {
+      try {
+        if (!fs.existsSync(manifestPath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+        const versionCode = Number(parsed.versionCode);
+        if (!Number.isFinite(versionCode) || versionCode <= 0) continue;
+        const releaseNotes = (parsed.releaseNotes && typeof parsed.releaseNotes === 'object')
+          ? parsed.releaseNotes as Record<string, unknown>
+          : {};
+        res.json({
+          versionCode,
+          versionName: String(parsed.versionName || FALLBACK_APP_UPDATE.versionName),
+          apkUrl: String(parsed.apkUrl || FALLBACK_APP_UPDATE.apkUrl),
+          mandatory: parsed.mandatory === true,
+          minSupportedVersionCode: Number(parsed.minSupportedVersionCode || 1),
+          publishedAt: String(parsed.publishedAt || ''),
+          releaseNotes: {
+            ar: Array.isArray(releaseNotes.ar) ? releaseNotes.ar.map(String) : [],
+            en: Array.isArray(releaseNotes.en) ? releaseNotes.en.map(String) : [],
+          },
+        });
+        return;
+      } catch {
+        // Try the next candidate / fallback below.
+      }
+    }
+    res.json(FALLBACK_APP_UPDATE);
   }));
 
   // ------------------------------------------------------------------
   // 1. AUTHENTICATION & PHONE OTP
   // ------------------------------------------------------------------
+  // OTP anti-abuse: lockout is keyed by the requesting device (deviceId sent
+  // by the app) or IP — never by the target phone number, so entering someone
+  // else's number cannot lock them out. Codes allow only 2 attempts.
+  const OTP_LOCK_MS = 10 * 60 * 60 * 1000;
+  const OTP_MAX_ATTEMPTS = 2;
+
+  function sanitizeDeviceId(raw: unknown): string {
+    const value = String(raw || '').trim();
+    return /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/.test(value) ? value : '';
+  }
+
+  function otpLockKey(req: Request, deviceIdRaw: unknown): string {
+    const deviceId = sanitizeDeviceId(deviceIdRaw);
+    if (deviceId) return `dev:${deviceId}`;
+    return `ip:${getClientIp(req) || 'unknown'}`;
+  }
+
+  async function getOtpLockUntil(lockKey: string): Promise<number> {
+    const row = (await db
+      .prepare('SELECT locked_until FROM otp_locks WHERE lock_key = ?')
+      .get(lockKey)) as { locked_until: number } | undefined;
+    return Number(row?.locked_until || 0);
+  }
+
+  async function lockOtp(lockKey: string, until: number, reason: string): Promise<void> {
+    await db
+      .prepare(
+        `INSERT INTO otp_locks (lock_key, locked_until, reason, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(lock_key) DO UPDATE SET locked_until = EXCLUDED.locked_until, reason = EXCLUDED.reason, created_at = EXCLUDED.created_at`
+      )
+      .run(lockKey, until, reason, Date.now());
+  }
+
   app.post('/api/auth/request-otp', asyncHandler(async (req: Request, res: Response) => {
     try {
       const ip = getClientIp(req);
       const phone = normalizePhone(String(req.body?.phone || ''));
       const channel: 'sms' | 'voice' = req.body?.channel === 'voice' ? 'voice' : 'sms';
+      const deviceId = sanitizeDeviceId(req.body?.deviceId);
+      const lockKey = otpLockKey(req, deviceId);
       if (!phone) {
         res.status(400).json({
           error: 'INVALID_PHONE',
@@ -575,9 +819,40 @@ async function startServer() {
         return;
       }
 
-      if (!checkRateLimit(`otp_ip_${ip}`, 25, 15 * 60_000) || !checkRateLimit(`otp_phone_${phone}`, 10, 15 * 60_000)) {
+      if (!checkRateLimit(`otp_ip_${ip}`, 25, 15 * 60_000) || !checkRateLimit(`otp_phone_${phone}`, 5, 60 * 60_000) || !checkRateLimit(`otp_lock_${lockKey}`, 10, 60 * 60_000)) {
         res.status(429).json({ error: 'RATE_LIMITED', message: 'تم تجاوز الحد المسموح لطلبات التحقق. يرجى الانتظار 15 دقيقة.' });
         return;
+      }
+
+      // Locked devices/IPs (failed/expired code within the last 10 hours)
+      // cannot request a new code until the lock expires.
+      const lockNow = Date.now();
+      let lockedUntil = await getOtpLockUntil(lockKey);
+      if (!lockedUntil) {
+        const lastAuthChallenge = (await db
+          .prepare(
+            `SELECT expires_at FROM otp_challenges
+             WHERE purpose = 'auth' AND consumed_at IS NULL AND (device_id = ? OR ip = ?)
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .get(deviceId || '', ip)) as { expires_at: number } | undefined;
+        if (lastAuthChallenge && Number(lastAuthChallenge.expires_at) < lockNow) {
+          lockedUntil = Number(lastAuthChallenge.expires_at) + OTP_LOCK_MS;
+          await lockOtp(lockKey, lockedUntil, 'expired_code');
+        }
+      }
+      if (lockedUntil > lockNow) {
+        const waitSeconds = Math.ceil((lockedUntil - lockNow) / 1000);
+        const waitHours = Math.ceil(waitSeconds / 3600);
+        res.status(429).json({
+          error: 'OTP_LOCKED',
+          waitSeconds,
+          message: `تم إيقاف هذا الجهاز مؤقتاً بسبب محاولات تحقق فاشلة. لا يمكن طلب رمز جديد من هذا الجهاز إلا بعد ${waitHours} ساعة.`,
+        });
+        return;
+      }
+      if (lockedUntil) {
+        await db.prepare('DELETE FROM otp_locks WHERE lock_key = ?').run(lockKey);
       }
 
       const existingSameChannel = await db
@@ -602,17 +877,29 @@ async function startServer() {
         return;
       }
 
+      if (!(await getAppSetting<boolean>('registration_enabled', true))) {
+        const existingUserRow = await db.prepare('SELECT id FROM users WHERE phone = ?').get(phone);
+        if (!existingUserRow) {
+          res.status(403).json({ error: 'REGISTRATION_DISABLED', message: 'التسجيل مغلق حالياً من لوحة التحكم' });
+          return;
+        }
+      }
+
       const code = generateOtpCode();
       const challengeId = generateId('otp');
       const resendAfter = now + 60_000;
       const expiresAt = now + 5 * 60_000;
 
       await db.prepare(
-        `INSERT INTO otp_challenges (id, phone, purpose, channel, code_hash, expires_at, attempts, resend_after, created_at)
-         VALUES (?, ?, 'auth', ?, ?, ?, 0, ?, ?)`
-      ).run(challengeId, phone, channel, hashSecret(code), expiresAt, resendAfter, now);
+        `INSERT INTO otp_challenges (id, phone, purpose, channel, code_hash, expires_at, attempts, resend_after, created_at, ip, device_id)
+         VALUES (?, ?, 'auth', ?, ?, ?, 0, ?, ?, ?, ?)`
+      ).run(challengeId, phone, channel, hashSecret(code), expiresAt, resendAfter, now, ip, deviceId || null);
 
-      const delivery = channel === 'voice' ? await sendVoiceOtp(phone, code) : await sendSmsOtp(phone, code);
+      const delivery = isTwilioVerifyConfigured()
+        ? await sendVerifyOtp(phone, channel)
+        : channel === 'voice'
+          ? await sendVoiceOtp(phone, code)
+          : await sendSmsOtp(phone, code);
       await logAudit(null, 'OTP_REQUESTED', `phone=${maskPhone(phone)} channel=${channel} mode=${delivery.mode}`, ip);
 
       res.json({
@@ -631,6 +918,8 @@ async function startServer() {
 
   app.post('/api/auth/verify-otp', asyncHandler(async (req: Request, res: Response) => {
     const ip = getClientIp(req);
+    const deviceId = sanitizeDeviceId(req.body?.deviceId);
+    const lockKey = otpLockKey(req, deviceId);
     const challengeId = String(req.body?.challengeId || '');
     const code = normalizeDigits(String(req.body?.code || '')).trim();
     const displayNameInput = String(req.body?.displayName || '').trim();
@@ -653,18 +942,52 @@ async function startServer() {
 
     const now = Date.now();
     if (Number(challenge.expires_at) < now) {
-      res.status(400).json({ error: 'OTP_EXPIRED', message: 'انتهت صلاحية رمز التحقق' });
+      await db.prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?').run(now, challengeId);
+      await lockOtp(lockKey, now + OTP_LOCK_MS, 'expired_code');
+      await logAudit(null, 'OTP_PHONE_LOCKED', `phone=${maskPhone(String(challenge.phone))} reason=expired_code`, ip);
+      res.status(400).json({
+        error: 'OTP_EXPIRED',
+        lockedHours: 10,
+        message: 'انتهت صلاحية رمز التحقق (5 دقائق). تم إيقاف هذا الجهاز عن طلب رموز جديدة لمدة 10 ساعات.',
+      });
       return;
     }
 
-    if (Number(challenge.attempts) >= 5) {
-      res.status(429).json({ error: 'OTP_MAX_ATTEMPTS', message: 'تم تجاوز عدد المحاولات المسموحة لهذا الرمز' });
+    if (Number(challenge.attempts) >= OTP_MAX_ATTEMPTS) {
+      await db.prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?').run(now, challengeId);
+      await lockOtp(lockKey, now + OTP_LOCK_MS, 'max_attempts');
+      await logAudit(null, 'OTP_PHONE_LOCKED', `phone=${maskPhone(String(challenge.phone))} reason=max_attempts`, ip);
+      res.status(429).json({ error: 'OTP_MAX_ATTEMPTS', lockedHours: 10, message: 'تم تجاوز عدد المحاولات المسموحة لهذا الرمز. تم إيقاف هذا الجهاز عن طلب رموز جديدة لمدة 10 ساعات.' });
       return;
     }
 
-    if (!verifySecret(code, String(challenge.code_hash))) {
+    let codeValid: boolean;
+    if (isTwilioVerifyConfigured()) {
+      try {
+        codeValid = await checkTwilioVerification(String(challenge.phone), code);
+      } catch (verifyErr) {
+        res.status(400).json({ error: 'VERIFY_FAILED', message: (verifyErr as Error).message });
+        return;
+      }
+    } else {
+      codeValid = verifySecret(code, String(challenge.code_hash));
+    }
+
+    if (!codeValid) {
+      const newAttempts = Number(challenge.attempts) + 1;
       await db.prepare('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ?').run(challengeId);
-      const remaining = 5 - (Number(challenge.attempts) + 1);
+      const remaining = OTP_MAX_ATTEMPTS - newAttempts;
+      if (remaining <= 0) {
+        await db.prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?').run(now, challengeId);
+        await lockOtp(lockKey, now + OTP_LOCK_MS, 'max_attempts');
+        await logAudit(null, 'OTP_PHONE_LOCKED', `phone=${maskPhone(String(challenge.phone))} reason=max_attempts`, ip);
+        res.status(429).json({
+          error: 'OTP_MAX_ATTEMPTS',
+          lockedHours: 10,
+          message: 'رمز التحقق غير صحيح وتم استنفاد المحاولتين. تم إيقاف هذا الجهاز عن طلب رموز جديدة لمدة 10 ساعات.',
+        });
+        return;
+      }
       res.status(400).json({
         error: 'WRONG_OTP',
         remainingAttempts: remaining,
@@ -674,6 +997,7 @@ async function startServer() {
     }
 
     await db.prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?').run(now, challengeId);
+    await db.prepare('DELETE FROM otp_locks WHERE lock_key = ?').run(lockKey);
 
     const phone = String(challenge.phone);
     let user = await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE phone = ?`).get(phone);
@@ -681,8 +1005,10 @@ async function startServer() {
 
     if (!user) {
       isNewUser = true;
-      // New accounts never receive admin privileges by signup order.
-      const role = 'user';
+      const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+      const adminPhoneEnv = process.env.ADMIN_PHONE ? normalizePhone(process.env.ADMIN_PHONE) : null;
+      // When ADMIN_PHONE is configured only that number becomes admin; otherwise the very first account does.
+      const role = adminPhoneEnv ? (adminPhoneEnv === phone ? 'admin' : 'user') : (Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user');
       const userId = generateId('usr');
       const fallbackName = displayNameInput || `مستخدم ${phone.slice(-4)}`;
 
@@ -695,11 +1021,6 @@ async function startServer() {
     } else if (Number(user.is_banned) === 1) {
       res.status(403).json({ error: 'ACCOUNT_BANNED', message: 'تم إيقاف هذا الحساب من قبل الإدارة' });
       return;
-    }
-
-    if (isConfiguredAdminIdentity(user)) {
-      await db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
-      user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
     }
 
     const token = generateToken();
@@ -731,6 +1052,129 @@ async function startServer() {
         ? { id: user.id, displayName: user.display_name, hasRecoveryEmail: Number(user.recovery_email_verified) === 1 }
         : await signUserAvatar(user),
     });
+  }));
+
+  // ------------------------------------------------------------------
+  // QR LINKED LOGIN (WhatsApp-Web style): the browser shows a QR code, the
+  // phone app scans it and confirms with its authenticated session, then the
+  // browser polls once to receive its own session token.
+  // ------------------------------------------------------------------
+  const QR_LINK_TTL_MS = 60 * 1000;
+
+  app.post('/api/auth/qr/start', asyncHandler(async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`qr_start_ip_${ip}`, 20, 15 * 60_000)) {
+      res.status(429).json({ error: 'RATE_LIMITED', message: 'تم تجاوز الحد المسموح. يرجى الانتظار قليلاً ثم حاول مرة أخرى.' });
+      return;
+    }
+    const now = Date.now();
+    await db.prepare('DELETE FROM qr_login_links WHERE expires_at < ?').run(now - 5 * 60_000);
+    const linkId = generateId('qrl');
+    const qrToken = generateToken();
+    const pollSecret = generateToken();
+    const expiresAt = now + QR_LINK_TTL_MS;
+    await db.prepare(
+      `INSERT INTO qr_login_links (id, token_hash, poll_secret_hash, status, expires_at, created_at)
+       VALUES (?, ?, ?, 'pending', ?, ?)`
+    ).run(linkId, sha256Hex(qrToken), sha256Hex(pollSecret), expiresAt, now);
+    res.json({ linkId, qrToken, pollSecret, expiresAt });
+  }));
+
+  app.post('/api/auth/qr/poll', asyncHandler(async (req: Request, res: Response) => {
+    const linkId = String(req.body?.linkId || '');
+    const pollSecret = String(req.body?.pollSecret || '');
+    if (!linkId || !pollSecret) {
+      res.status(400).json({ error: 'INVALID_INPUT', message: 'بيانات الربط غير مكتملة' });
+      return;
+    }
+    const link = (await db.prepare('SELECT * FROM qr_login_links WHERE id = ?').get(linkId)) as Record<string, unknown> | undefined;
+    if (!link || sha256Hex(pollSecret) !== String(link.poll_secret_hash)) {
+      res.status(400).json({ error: 'INVALID_LINK', message: 'رابط الربط غير صالح' });
+      return;
+    }
+    const now = Date.now();
+    if (String(link.status) === 'pending' && Number(link.expires_at) < now) {
+      res.json({ status: 'expired' });
+      return;
+    }
+    if (String(link.status) === 'denied') {
+      res.json({ status: 'denied' });
+      return;
+    }
+    if (String(link.status) !== 'approved' || !link.session_token_raw) {
+      res.json({ status: 'pending' });
+      return;
+    }
+    const rawToken = String(link.session_token_raw);
+    const sessionId = String(link.session_id || '');
+    await db.prepare('UPDATE qr_login_links SET session_token_raw = NULL, status = ? WHERE id = ?').run('consumed', linkId);
+    const user = await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(String(link.user_id));
+    if (!user) {
+      res.status(400).json({ error: 'INVALID_LINK', message: 'لم يعد الحساب موجوداً' });
+      return;
+    }
+    const hasPin = Number(user.two_fa_enabled) === 1;
+    const hasTotp = Number(user.totp_enabled) === 1;
+    const twoFaEnabled = hasPin || hasTotp;
+    res.json({
+      status: 'approved',
+      token: rawToken,
+      sessionId,
+      requires2FA: twoFaEnabled,
+      twoFaMethods: {
+        pin: hasPin,
+        totp: hasTotp,
+        phoneCall: !String(user.phone || '').startsWith('google:'),
+      },
+      user: twoFaEnabled
+        ? { id: user.id, displayName: user.display_name, hasRecoveryEmail: Number(user.recovery_email_verified) === 1 }
+        : await signUserAvatar(user),
+    });
+  }));
+
+  app.post('/api/auth/qr/confirm', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const qrToken = String(req.body?.qrToken || req.body?.token || '').trim();
+    if (!qrToken) {
+      res.status(400).json({ error: 'INVALID_INPUT', message: 'رمز QR غير صالح' });
+      return;
+    }
+    const link = (await db.prepare('SELECT * FROM qr_login_links WHERE token_hash = ?').get(sha256Hex(qrToken))) as Record<string, unknown> | undefined;
+    const now = Date.now();
+    if (!link || String(link.status) !== 'pending' || Number(link.expires_at) < now) {
+      res.status(400).json({ error: 'INVALID_LINK', message: 'انتهت صلاحية رمز QR أو تم استخدامه. اطلب رمزاً جديداً من المتصفح.' });
+      return;
+    }
+    const userId = req.auth!.userId;
+    const user = await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(userId);
+    if (!user || Number(user.is_banned) === 1) {
+      res.status(403).json({ error: 'ACCOUNT_BANNED', message: 'تم إيقاف هذا الحساب من قبل الإدارة' });
+      return;
+    }
+    const twoFaEnabled = Number(user.two_fa_enabled) === 1 || Number(user.totp_enabled) === 1;
+    const token = generateToken();
+    const sessionId = generateId('ses');
+    await db.prepare(
+      `INSERT INTO sessions (id, user_id, token_hash, device_name, device_os, ip_address, is_verified_2fa, last_active_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(sessionId, userId, sha256Hex(token), 'Web Browser (QR Linked)', 'Web', ip, twoFaEnabled ? 0 : 1, now, now);
+    await db.prepare(
+      `UPDATE qr_login_links SET status = 'approved', user_id = ?, session_id = ?, session_token_raw = ?, decided_at = ? WHERE id = ?`
+    ).run(userId, sessionId, token, now, String(link.id));
+    await logAudit(userId, 'LOGIN_QR_CONFIRMED', `session=${sessionId} link=${String(link.id)}`, ip);
+    res.json({ ok: true });
+  }));
+
+  app.post('/api/auth/qr/reject', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const qrToken = String(req.body?.qrToken || req.body?.token || '').trim();
+    if (!qrToken) {
+      res.status(400).json({ error: 'INVALID_INPUT', message: 'رمز QR غير صالح' });
+      return;
+    }
+    await db.prepare(
+      `UPDATE qr_login_links SET status = 'denied', decided_at = ? WHERE token_hash = ? AND status = 'pending'`
+    ).run(Date.now(), sha256Hex(qrToken));
+    res.json({ ok: true });
   }));
 
   app.post('/api/auth/google', asyncHandler(async (req: Request, res: Response) => {
@@ -774,7 +1218,8 @@ async function startServer() {
       let isNewUser = false;
       if (!user) {
         isNewUser = true;
-        const role = 'user';
+        const totalUsersRow = await db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+        const role = !process.env.ADMIN_PHONE && Number(totalUsersRow.cnt) === 0 ? 'admin' : 'user';
         const userId = generateId('usr');
         const placeholderPhone = `google:${verified.canonicalUid}`;
         const fallbackName = (
@@ -830,11 +1275,6 @@ async function startServer() {
           now,
           user.id
         );
-        user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
-      }
-
-      if (isConfiguredAdminIdentity(user)) {
-        await db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
         user = requireDatabaseRow(await db.prepare(`SELECT ${SAFE_USER_COLUMNS} FROM users WHERE id = ?`).get(user.id));
       }
 
@@ -1656,12 +2096,22 @@ async function startServer() {
   app.get('/api/sessions', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
     const rows = await db
       .prepare(
-        `SELECT id, device_name, device_os, ip_address, is_verified_2fa, last_active_at, created_at
+        `SELECT id, device_name, device_os, is_verified_2fa, last_active_at, created_at
          FROM sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_active_at DESC`
       )
       .all(req.auth!.userId);
+    // Session IPs stay server-side only (security auditing / OTP lockout) and
+    // are deliberately never exposed to clients.
     res.json({
-      sessions: rows.map((r) => ({ ...r, isCurrent: r.id === req.auth!.sessionId })),
+      sessions: rows.map((r) => ({
+        id: r.id,
+        device_name: r.device_name,
+        device_os: r.device_os,
+        is_verified_2fa: r.is_verified_2fa,
+        last_active_at: r.last_active_at,
+        created_at: r.created_at,
+        isCurrent: r.id === req.auth!.sessionId,
+      })),
     });
   }));
 
@@ -1711,6 +2161,7 @@ async function startServer() {
       ['privacyStatus', 'privacy_status'],
       ['privacyLastSeen', 'privacy_last_seen'],
       ['privacyGroups', 'privacy_groups'],
+      ['privacyOnline', 'privacy_online'],
     ];
     for (const [bodyKey, col] of privacyFields) {
       if (['everyone', 'contacts', 'nobody'].includes(b[bodyKey])) {
@@ -1725,6 +2176,22 @@ async function startServer() {
     if (typeof b.notifCalls === 'boolean') {
       updates.push('notif_calls = ?');
       params.push(b.notifCalls ? 1 : 0);
+    }
+    if (typeof b.notifGroups === 'boolean') {
+      updates.push('notif_groups = ?');
+      params.push(b.notifGroups ? 1 : 0);
+    }
+    if (typeof b.readReceiptsEnabled === 'boolean') {
+      updates.push('read_receipts_enabled = ?');
+      params.push(b.readReceiptsEnabled ? 1 : 0);
+    }
+    if (typeof b.typingVisibility === 'boolean') {
+      updates.push('typing_visibility = ?');
+      params.push(b.typingVisibility ? 1 : 0);
+    }
+    if (typeof b.voiceIndicatorEnabled === 'boolean') {
+      updates.push('voice_indicator_enabled = ?');
+      params.push(b.voiceIndicatorEnabled ? 1 : 0);
     }
     if (typeof b.notifStatuses === 'boolean') {
       updates.push('notif_statuses = ?');
@@ -1954,6 +2421,17 @@ async function startServer() {
     res.json({ users: visible });
   }));
 
+  // Current E2EE public key of any user (public keys are not secret). Clients
+  // fetch this right before encrypting a direct message so a peer who rotated
+  // their device key (reinstall / re-register) is never sent to with a stale key.
+  app.get('/api/users/:userId/public-key', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const rows = await db
+      .prepare('SELECT public_key_jwk FROM users WHERE id = ?')
+      .all(String(req.params.userId));
+    const row = rows[0] as Record<string, unknown> | undefined;
+    res.json({ publicKeyJwk: row?.public_key_jwk ? String(row.public_key_jwk) : null });
+  }));
+
   app.get('/api/blocks', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
     const rows = await db
       .prepare(
@@ -2037,6 +2515,10 @@ async function startServer() {
             ? members[0]
             : members.find((m) => m.id !== userId) || null
           : null;
+      if (c.type === 'direct' && peer && !isSelfChat) {
+        const rawPeer = memberRows.find((m) => String(m.id) === String(peer.id)) as Record<string, unknown> | undefined;
+        if (rawPeer?.phone) peer.phone = String(rawPeer.phone);
+      }
       const lastMsgRow = await db
         .prepare(
           `SELECT m.*, u.display_name AS sender_name, u.avatar_url AS sender_avatar
@@ -2292,7 +2774,10 @@ async function startServer() {
     rows.reverse();
 
     const formattedMessages = await Promise.all(rows.map((r) => formatMessageRow(r, userId)));
-    res.json({ messages: formattedMessages });
+    const lrRow = await db.prepare(
+      'SELECT MAX(r.read_at) AS last_read_at FROM message_receipts r JOIN messages m ON m.id = r.message_id WHERE m.chat_id = ? AND r.user_id = ?'
+    ).get(chatId, userId) as { last_read_at?: number | null } | undefined;
+    res.json({ messages: formattedMessages, lastReadAt: lrRow?.last_read_at ? Number(lrRow.last_read_at) : null });
   }));
 
   app.post('/api/chats/:chatId/messages', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
@@ -2351,6 +2836,20 @@ async function startServer() {
       safeForwardedFromId = String(b.forwardedFromId);
     }
 
+    const clientIdRaw = typeof b.clientId === 'string' ? b.clientId.trim().slice(0, 64) : '';
+    const clientId = /^[A-Za-z0-9_-]{8,64}$/.test(clientIdRaw) ? clientIdRaw : null;
+    if (clientId) {
+      const existing = await db.prepare(
+        `SELECT m.*, u.display_name AS sender_name, u.avatar_url AS sender_avatar
+         FROM messages m JOIN users u ON u.id = m.sender_id
+         WHERE m.sender_id = ? AND m.client_id = ?`,
+      ).get(userId, clientId) as Record<string, unknown> | undefined;
+      if (existing) {
+        res.json({ message: await formatMessageRow(existing, userId), deduplicated: true });
+        return;
+      }
+    }
+
     const msgId = generateId('msg');
     const now = Date.now();
     const type = ['text', 'image', 'video', 'audio', 'file', 'location'].includes(b.type) ? b.type : 'text';
@@ -2358,8 +2857,8 @@ async function startServer() {
     await db.prepare(
       `INSERT INTO messages (
          id, chat_id, sender_id, reply_to_id, forwarded_from_id, type, content,
-         is_encrypted, media_url, media_name, media_size, media_mime, lat, lng, location_label, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         is_encrypted, media_url, media_name, media_size, media_mime, lat, lng, location_label, client_id, media_expires_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       msgId,
       chatId,
@@ -2376,6 +2875,8 @@ async function startServer() {
       typeof b.lat === 'number' ? b.lat : null,
       typeof b.lng === 'number' ? b.lng : null,
       String(b.locationLabel || ''),
+      clientId,
+      mediaUrl ? now + (await mediaRetentionDays()) * 86400000 : null,
       now
     );
 
@@ -2416,6 +2917,8 @@ async function startServer() {
       return;
     }
     const now = Date.now();
+    const readerPrefs = await db.prepare('SELECT read_receipts_enabled FROM users WHERE id = ?').get(userId) as { read_receipts_enabled?: number } | undefined;
+    const shareReads = !readerPrefs || Number(readerPrefs.read_receipts_enabled) !== 0;
 
     const unreadMsgs = await db
       .prepare(
@@ -2432,18 +2935,107 @@ async function startServer() {
          ON CONFLICT(message_id, user_id) DO UPDATE SET
            delivered_at = COALESCE(delivered_at, excluded.delivered_at),
            read_at = COALESCE(read_at, excluded.read_at)`
-      ).run(m.id, userId, now, now);
+      ).run(m.id, userId, now, shareReads ? now : null);
 
-      broadcastToUser(m.sender_id, 'receipt:update', {
-        messageId: m.id,
-        chatId,
-        userId,
-        deliveredAt: now,
-        readAt: now,
-      });
+      if (shareReads) {
+        broadcastToUser(m.sender_id, 'receipt:update', {
+          messageId: m.id,
+          chatId,
+          userId,
+          deliveredAt: now,
+          readAt: now,
+        });
+      }
     }
 
     res.json({ ok: true, count: unreadMsgs.length });
+  }));
+
+  app.post('/api/chats/:chatId/messages/:messageId/media-ack', asyncHandler(requireVerifiedAuth), asyncHandler(async (req, res) => {
+    const chatId = String(req.params.chatId);
+    const messageId = String(req.params.messageId);
+    const userId = req.auth!.userId;
+    const member = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(chatId, userId);
+    if (!member) {
+      res.status(403).json({ error: 'NOT_A_MEMBER' });
+      return;
+    }
+    const msg = await db.prepare(
+      'SELECT id, sender_id, media_url, media_deleted_at FROM messages WHERE id = ? AND chat_id = ? AND deleted_for_all = 0',
+    ).get(messageId, chatId) as { id: string; sender_id: string; media_url: string | null; media_deleted_at: number | null } | undefined;
+    if (!msg || !msg.media_url) {
+      res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
+      return;
+    }
+    if (String(msg.sender_id) === userId) {
+      res.status(400).json({ error: 'SENDER_NO_ACK_NEEDED' });
+      return;
+    }
+    if (!msg.media_deleted_at) {
+      await db.prepare('INSERT OR IGNORE INTO media_download_acks (message_id, user_id, acked_at) VALUES (?, ?, ?)').run(messageId, userId, Date.now());
+      void tryCleanupDeliveredMedia();
+    }
+    res.json({ ok: true, mediaDeleted: Boolean(msg.media_deleted_at) });
+  }));
+
+  app.get('/api/sync', asyncHandler(requireVerifiedAuth), asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
+    const since = Math.max(0, Number(req.query.since || 0) || 0);
+    const rows = await db.prepare(
+      `SELECT m.*, u.display_name AS sender_name, u.avatar_url AS sender_avatar
+       FROM messages m JOIN users u ON u.id = m.sender_id
+       JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
+       WHERE m.id NOT IN (SELECT message_id FROM message_hidden_for WHERE user_id = ?)
+         AND (m.created_at > ? OR m.edited_at > ? OR m.deleted_at > ? OR m.media_deleted_at > ?)
+       ORDER BY m.created_at ASC LIMIT 500`
+    ).all(userId, userId, since, since, since, since) as Array<Record<string, unknown>>;
+    const messages = [];
+    let cursor = since;
+    for (const r of rows) {
+      messages.push(await formatMessageRow(r, userId));
+      cursor = Math.max(cursor, Number(r.created_at || 0), Number(r.edited_at || 0), Number(r.deleted_at || 0), Number(r.media_deleted_at || 0));
+    }
+    res.json({ messages, cursor, serverTime: Date.now() });
+  }));
+
+
+  // ------------------------------------------------------------------
+  // MESSAGE REACTIONS (toggle; grouped counts returned for the message)
+  // ------------------------------------------------------------------
+  const ALLOWED_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '😡', '🙏', '🔥', '👏', '💯', '🎉', '❓'];
+  app.post('/api/messages/:id/react', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const msgId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const emoji = String(req.body?.emoji || '');
+    if (!ALLOWED_REACTIONS.includes(emoji)) {
+      res.status(400).json({ error: 'INVALID_REACTION' });
+      return;
+    }
+    const msg = await db.prepare('SELECT chat_id FROM messages WHERE id = ?').get(msgId) as { chat_id?: string } | undefined;
+    if (!msg?.chat_id) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    const member = await db.prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?').get(msg.chat_id, userId);
+    if (!member) {
+      res.status(403).json({ error: 'NOT_A_MEMBER' });
+      return;
+    }
+    const existing = await db.prepare('SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').get(msgId, userId, emoji);
+    if (existing) {
+      await db.prepare('DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').run(msgId, userId, emoji);
+    } else {
+      await db.prepare('INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)').run(msgId, userId, emoji, Date.now());
+    }
+    const rows = await db.prepare('SELECT emoji, user_id FROM message_reactions WHERE message_id = ?').all(msgId) as Array<{ emoji: string; user_id: string }>;
+    const map = new Map<string, { emoji: string; count: number; mine: boolean }>();
+    for (const r of rows) {
+      const cur = map.get(r.emoji) || { emoji: r.emoji, count: 0, mine: false };
+      cur.count += 1;
+      if (r.user_id === userId) cur.mine = true;
+      map.set(r.emoji, cur);
+    }
+    res.json({ reactions: [...map.values()] });
   }));
 
   app.patch('/api/messages/:id', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
@@ -2464,11 +3056,9 @@ async function startServer() {
     }
 
     const editedAt = Date.now();
-    await db.prepare('UPDATE messages SET content = ?, is_edited = 1, edited_at = ? WHERE id = ?').run(
-      content,
-      editedAt,
-      msgId
-    );
+    await db.prepare(
+      'UPDATE messages SET content = ?, is_encrypted = ?, is_edited = 1, edited_at = ? WHERE id = ?'
+    ).run(content, req.body?.isEncrypted ? 1 : 0, editedAt, msgId);
 
     const members = await db.prepare('SELECT user_id FROM chat_members WHERE chat_id = ?').all(msg.chat_id) as Array<{
       user_id: string;
@@ -2484,8 +3074,8 @@ async function startServer() {
     const scope = req.query.scope === 'everyone' ? 'everyone' : 'me';
     const userId = req.auth!.userId;
 
-    const msg = await db.prepare('SELECT id, chat_id, sender_id FROM messages WHERE id = ?').get(msgId) as
-      | { id: string; chat_id: string; sender_id: string }
+    const msg = await db.prepare('SELECT id, chat_id, sender_id, media_url FROM messages WHERE id = ?').get(msgId) as
+      | { id: string; chat_id: string; sender_id: string; media_url: string | null }
       | undefined;
     if (!msg) {
       res.status(404).json({ error: 'NOT_FOUND' });
@@ -2497,7 +3087,15 @@ async function startServer() {
         res.status(403).json({ error: 'FORBIDDEN' });
         return;
       }
-      await db.prepare("UPDATE messages SET deleted_for_all = 1, content = '', media_url = '' WHERE id = ?").run(msgId);
+      const detachedMediaKey = String(msg.media_url || '');
+      await db.prepare("UPDATE messages SET deleted_for_all = 1, deleted_at = ?, content = '', media_url = '' WHERE id = ?").run(Date.now(), msgId);
+      if (detachedMediaKey) {
+        const refCount = Number(((await db.prepare("SELECT COUNT(*) AS cnt FROM messages WHERE media_url = ? AND deleted_for_all = 0").get(detachedMediaKey)) as { cnt: number }).cnt);
+        const statusRef = await db.prepare('SELECT 1 AS one FROM statuses WHERE media_url = ? AND expires_at > ? LIMIT 1').get(detachedMediaKey, Date.now()).catch(() => undefined);
+        if (refCount === 0 && !statusRef) {
+          await deletePrivateAttachments([detachedMediaKey]).catch(() => undefined);
+        }
+      }
       const members = await db.prepare('SELECT user_id FROM chat_members WHERE chat_id = ?').all(msg.chat_id) as Array<{
         user_id: string;
       }>;
@@ -2530,12 +3128,13 @@ async function startServer() {
     try {
       const prefs = await db
         .prepare(
-          `SELECT u.notif_messages, cm.muted_until FROM users u
+          `SELECT u.notif_messages, u.notif_groups, cm.muted_until FROM users u
            JOIN chat_members cm ON cm.user_id = u.id AND cm.chat_id = ?
            WHERE u.id = ?`
         )
-        .get(chatId, recipientId) as { notif_messages: number; muted_until: number } | undefined;
+        .get(chatId, recipientId) as { notif_messages: number; notif_groups?: number; muted_until: number } | undefined;
       if (!prefs || Number(prefs.notif_messages) !== 1 || Number(prefs.muted_until) > Date.now()) return;
+      if (groupTitle && Number(prefs.notif_groups ?? 1) !== 1) return;
       const sender = await db.prepare('SELECT display_name FROM users WHERE id = ?').get(senderId) as { display_name: string } | undefined;
       const senderName = sender?.display_name || 'الثريا';
       // Message text is never placed in the push payload: it passes through Google's
@@ -2569,8 +3168,63 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
+  app.get('/api/push/vapid-public-key', asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ ok: true, publicKey: getVapidPublicKey(), webPushEnabled: isWebPushConfigured() });
+  }));
+
+  app.post('/api/push/web-subscribe', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const sub = (req.body?.subscription || {}) as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+    const ok = await subscribeWebPush(req.auth!.userId, {
+      endpoint: String(sub.endpoint || ''),
+      p256dh: String(sub.keys?.p256dh || ''),
+      auth: String(sub.keys?.auth || ''),
+    });
+    if (!ok) {
+      res.status(400).json({ error: 'INVALID_SUBSCRIPTION' });
+      return;
+    }
+    res.json({ ok: true, webPushEnabled: isWebPushConfigured() });
+  }));
+
+  app.post('/api/push/web-unsubscribe', asyncHandler(requireAnySession), asyncHandler(async (req: Request, res: Response) => {
+    const endpoint = String(req.body?.endpoint || '');
+    if (endpoint) await unsubscribeWebPush(req.auth!.userId, endpoint);
+    res.json({ ok: true });
+  }));
+
+  // Ringing call awaiting this user (e.g. answered from the lock-screen call
+  // UI while the WebSocket was already connected, so no replay was sent).
+  app.get('/api/calls/pending', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const pending = getPendingCallForUser(req.auth!.userId);
+    res.json({ ok: true, pending: pending ? { ...pending.payload, ice: pending.ice } : null });
+  }));
+
+  // Decline a ringing call over REST. Used by the native lock-screen decline
+  // action when the app itself is not running.
+  app.post('/api/calls/:id/decline', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    const callId = String(req.params.id);
+    const call = (await db.prepare('SELECT id, caller_id, callee_id, status FROM calls WHERE id = ?').get(callId)) as
+      | { caller_id: string; callee_id: string; status: string }
+      | undefined;
+    if (!call || call.callee_id !== req.auth!.userId) {
+      res.status(404).json({ error: 'CALL_NOT_FOUND' });
+      return;
+    }
+    if (call.status === 'ringing') {
+      await db.prepare("UPDATE calls SET status = 'declined', ended_at = ? WHERE id = ?").run(Date.now(), callId);
+    }
+    cancelPendingCall(callId);
+    broadcastToUser(call.caller_id, 'call:decline', { callId });
+    res.json({ ok: true });
+  }));
+
   app.get('/api/rtc/ice-servers', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
     res.json({ iceServers: await buildIceServers(req.auth!.userId) });
+  }));
+
+  // Short-lived ICE config: HMAC TURN credentials + relay policy when TURN exists.
+  app.get('/api/rtc/ice-config', asyncHandler(requireVerifiedAuth), asyncHandler(async (req: Request, res: Response) => {
+    res.json(await buildIceConfig(req.auth!.userId));
   }));
 
   // Reply to a status privately: delivered as a direct message to its owner.
@@ -2651,6 +3305,14 @@ async function startServer() {
     if (!req.file) {
       res.status(400).json({ error: 'NO_FILE' });
       return;
+    }
+    const uploadRestrictHours = await getAppSetting<number>('new_account_upload_restrict_hours', 0);
+    if (uploadRestrictHours > 0) {
+      const owner = await db.prepare('SELECT created_at FROM users WHERE id = ?').get(req.auth!.userId) as { created_at: number } | undefined;
+      if (owner && Date.now() - Number(owner.created_at) < uploadRestrictHours * 3600000) {
+        res.status(403).json({ error: 'NEW_ACCOUNT_UPLOAD_RESTRICTED', message: 'رفع الملفات مقيد للحسابات الجديدة مؤقتاً' });
+        return;
+      }
     }
     const attachment = await uploadPrivateAttachment(req.auth!.userId, req.file);
     res.json({
@@ -3098,6 +3760,29 @@ async function startServer() {
     res.sendFile(luxuryIconPath);
   }));
 
+  // Android APK direct download (installable package built for this server).
+  const apkPathCandidates = [
+    process.env.APK_PATH,
+    '/var/lib/althuraya/downloads/al-thuraya.apk',
+    path.join(process.cwd(), 'public', 'al-thuraya.apk'),
+    path.join(process.cwd(), 'downloads', 'al-thuraya.apk'),
+  ].filter((p): p is string => Boolean(p));
+  app.get(['/al-thuraya.apk', '/download/al-thuraya.apk'], asyncHandler((_req: Request, res: Response) => {
+    const apkPath = apkPathCandidates.find((p) => fs.existsSync(p));
+    if (!apkPath) {
+      res.status(404).json({ error: 'APK_NOT_FOUND', message: '\u0645\u0644\u0641 APK \u063a\u064a\u0631 \u0645\u062a\u0627\u062d \u062d\u0627\u0644\u064a\u0627\u064b' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="al-thuraya.apk"');
+    // Same filename for every release: never let a proxy/browser cache serve an old APK.
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.sendFile(path.resolve(apkPath));
+  }));
+
   app.get('/download.html', asyncHandler((_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
@@ -3133,6 +3818,13 @@ async function startServer() {
     </div>
 
     <div class="card">
+      <h2>📱 تنزيل تطبيق Android (APK) — تثبيت مباشر</h2>
+      <p>حمّل ملف APK وثبّته مباشرة على هاتف Android (فعّل «التثبيت من مصادر غير معروفة» عند الطلب). يتصل التطبيق تلقائياً بهذا الخادم: althuraya.xyz</p>
+      <a class="btn btn-primary" href="/al-thuraya.apk">تنزيل APK الآن</a>
+      <code id="apkUrl"></code>
+    </div>
+
+    <div class="card">
       <h2>1. أيقونة تطبيق الثريا الفخمة (1:1 عالية الدقة)</h2>
       <div class="icon-box">
         <img class="icon-preview" src="/al-thuraya-icon.jpg" alt="أيقونة الثريا الفخمة" />
@@ -3160,6 +3852,7 @@ async function startServer() {
   </div>
   <script>
     const origin = window.location.origin;
+    document.getElementById('apkUrl').textContent = origin + '/al-thuraya.apk';
     document.getElementById('iconUrl').textContent = origin + '/al-thuraya-icon.jpg';
     document.getElementById('htmlUrl').textContent = origin + '/al-thuraya-html-bundle.zip';
     document.getElementById('fullUrl').textContent = origin + '/al-thuraya-source-android.zip';
@@ -3191,7 +3884,7 @@ async function startServer() {
         const supportEmail = escapeHtml(String(process.env.SUPPORT_EMAIL || '').trim() || 'support email not configured');
         html = fs.readFileSync(path.resolve(process.cwd(), 'server', 'pages', file), 'utf8')
           .replaceAll('{{SUPPORT_EMAIL}}', supportEmail)
-          .replaceAll('{{UPDATED}}', '2026-12-25');
+          .replaceAll('{{UPDATED}}', '2026-12-29');
         pageCache.set(file, html);
       }
       res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -3202,6 +3895,23 @@ async function startServer() {
   const server = http.createServer(app);
   setupWebSocketServer(server);
 
+  registerControlRoutes(app, { getClientIp });
+  registerAuthorityRoutes(app, { getClientIp });
+  registerAdminStatic(app);
+
+  // Android App Links: published APK package + release signer fingerprint.
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json([{
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'com.thuraya.messenger',
+        sha256_cert_fingerprints: ['EF:1E:52:62:E2:DA:52:12:AE:CD:DA:E3:3B:7A:87:6E:1B:2B:E5:24:98:F4:A3:C3:82:0B:95:57:09:1C:71:65'],
+      },
+    }]);
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use('/api', (_req, res) => {
@@ -3209,6 +3919,8 @@ async function startServer() {
     });
     app.use(express.static(distDir));
     app.get('*', asyncHandler((_req, res) => {
+      // HTML entries (home + /web app) must never be cached with an old bundle hash.
+      res.setHeader('Cache-Control', 'no-store');
       res.sendFile(path.join(distDir, 'index.html'));
     }));
   } else {
@@ -3247,6 +3959,7 @@ async function startServer() {
   };
   void purgeExpiredStatuses();
   setInterval(() => { void purgeExpiredStatuses(); }, 60 * 60 * 1000).unref();
+  setInterval(() => { void tryCleanupDeliveredMedia(); }, 60 * 60 * 1000).unref();
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[AL THURAYA] Server listening on http://0.0.0.0:${PORT}`);

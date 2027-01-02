@@ -51,7 +51,36 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
   resend_after BIGINT NOT NULL,
   consumed_at BIGINT,
   created_at BIGINT NOT NULL,
-  channel TEXT NOT NULL DEFAULT 'sms'
+  channel TEXT NOT NULL DEFAULT 'sms',
+  ip TEXT,
+  device_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS phone_otp_locks (
+  phone TEXT PRIMARY KEY,
+  locked_until BIGINT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS otp_locks (
+  lock_key TEXT PRIMARY KEY,
+  locked_until BIGINT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS qr_login_links (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL,
+  poll_secret_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  user_id TEXT,
+  session_id TEXT,
+  session_token_raw TEXT,
+  expires_at BIGINT NOT NULL,
+  created_at BIGINT NOT NULL,
+  decided_at BIGINT
 );
 
 CREATE TABLE IF NOT EXISTS email_challenges (

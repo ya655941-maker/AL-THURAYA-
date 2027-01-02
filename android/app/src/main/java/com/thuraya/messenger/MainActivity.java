@@ -1,39 +1,43 @@
 package com.thuraya.messenger;
 
 import android.Manifest;
-import android.media.AudioDeviceInfo;
-import android.media.AudioManager;
-import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
-import com.google.android.gms.auth.api.signin.GoogleSignIn;
-import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
-import com.google.android.gms.auth.api.signin.GoogleSignInClient;
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
-import com.google.android.gms.common.api.ApiException;
-import com.google.android.gms.tasks.Task;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.Intent;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.PowerManager;
+import android.provider.Settings;
+import androidx.core.app.NotificationCompat;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-    private static final String FALLBACK_WEB_CLIENT_ID =
-        "634313832888-9q5nunop3an97tvd969hed9nhi50k2rh.apps.googleusercontent.com";
-
-    private GoogleSignInClient googleSignInClient;
-    private ActivityResultLauncher<Intent> googleSignInLauncher;
-    private boolean jsBridgeAttached = false;
     private boolean biometricBridgeAttached = false;
-    private boolean speakerBridgeAttached = false;
+    private boolean mediaBridgeAttached = false;
+    private static MainActivity current;
+
+    static void evaluateJs(String js) {
+        MainActivity activity = current;
+        if (activity == null || activity.bridge == null || activity.bridge.getWebView() == null) return;
+        activity.runOnUiThread(() -> {
+            try {
+                activity.bridge.getWebView().evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+                // WebView gone; the JS side re-reads state on next resume.
+            }
+        });
+    }
 
     private void enableWebViewCookiesAndBridge() {
         CookieManager cookieManager = CookieManager.getInstance();
@@ -42,17 +46,13 @@ public class MainActivity extends BridgeActivity {
             WebView webView = this.bridge.getWebView();
             if (webView != null) {
                 cookieManager.setAcceptThirdPartyCookies(webView, true);
-                if (!jsBridgeAttached) {
-                    webView.addJavascriptInterface(new GoogleAuthJsBridge(), "ThurayaGoogleAuth");
-                    jsBridgeAttached = true;
-                }
                 if (!biometricBridgeAttached) {
                     webView.addJavascriptInterface(new BiometricJsBridge(), "ThurayaBiometric");
                     biometricBridgeAttached = true;
                 }
-                if (!speakerBridgeAttached) {
-                    webView.addJavascriptInterface(new SpeakerphoneJsBridge(), "ThurayaAudioRoute");
-                    speakerBridgeAttached = true;
+                if (!mediaBridgeAttached) {
+                    webView.addJavascriptInterface(new MediaPermissionBridge(), "ThurayaMedia");
+                    mediaBridgeAttached = true;
                 }
             }
         }
@@ -111,149 +111,320 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private class SpeakerphoneJsBridge {
-        @JavascriptInterface
-        public boolean isAvailable() {
-            return getSystemService(AUDIO_SERVICE) instanceof AudioManager;
-        }
-
-        @JavascriptInterface
-        public boolean setSpeakerphone(boolean enabled) {
-            runOnUiThread(() -> {
-                AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
-                if (audioManager == null) return;
-                audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    int targetType = enabled
-                        ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                        : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
-                    for (AudioDeviceInfo device : audioManager.getAvailableCommunicationDevices()) {
-                        if (device.getType() == targetType) {
-                            audioManager.setCommunicationDevice(device);
-                            return;
-                        }
-                    }
-                    if (enabled) {
-                        audioManager.clearCommunicationDevice();
-                    }
-                } else {
-                    audioManager.setSpeakerphoneOn(enabled);
-                }
-            });
-            return true;
-        }
-
-        @JavascriptInterface
-        public void resetAudioRoute() {
-            runOnUiThread(() -> {
-                AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
-                if (audioManager == null) return;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    audioManager.clearCommunicationDevice();
-                } else {
-                    audioManager.setSpeakerphoneOn(false);
-                }
-                audioManager.setMode(AudioManager.MODE_NORMAL);
-            });
-        }
-    }
-
-    private void initGoogleSignIn() {
-        int webClientIdRes = getResources().getIdentifier("default_web_client_id", "string", getPackageName());
-        String webClientId = webClientIdRes != 0 ? getString(webClientIdRes) : FALLBACK_WEB_CLIENT_ID;
-        if (webClientId == null || webClientId.trim().isEmpty()) {
-            webClientId = FALLBACK_WEB_CLIENT_ID;
-        }
-        GoogleSignInOptions gso = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-            .requestIdToken(webClientId)
-            .requestEmail()
-            .requestProfile()
-            .build();
-        googleSignInClient = GoogleSignIn.getClient(this, gso);
-
-        googleSignInLauncher = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(),
-            result -> {
+    private void applyAudioRoute(String route) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            boolean speaker = "speaker".equals(route);
+            boolean bluetooth = "bluetooth".equals(route);
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            if (bluetooth) {
                 try {
-                    Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(result.getData());
-                    GoogleSignInAccount account = task.getResult(ApiException.class);
-                    JSONObject payload = new JSONObject();
-                    payload.put("ok", true);
-                    payload.put("idToken", account.getIdToken() != null ? account.getIdToken() : "");
-                    payload.put("email", account.getEmail() != null ? account.getEmail() : "");
-                    payload.put("displayName", account.getDisplayName() != null ? account.getDisplayName() : "");
-                    payload.put("photoUrl", account.getPhotoUrl() != null ? account.getPhotoUrl().toString() : "");
-                    dispatchGoogleAuthToJs(payload.toString());
-                } catch (ApiException e) {
-                    emitGoogleError("Google Sign-In error (" + e.getStatusCode() + ")", e.getStatusCode());
-                } catch (Exception e) {
-                    emitGoogleError(e.getMessage() != null ? e.getMessage() : "Google Sign-In failed", -1);
+                    am.startBluetoothSco();
+                    am.setBluetoothScoOn(true);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    am.setSpeakerphoneOn(false);
+                } catch (Throwable ignored) {
+                }
+            } else {
+                try {
+                    am.setBluetoothScoOn(false);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    am.stopBluetoothSco();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    am.setSpeakerphoneOn(speaker);
+                } catch (Throwable ignored) {
                 }
             }
-        );
-    }
-
-    private void emitGoogleError(String message, int code) {
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("ok", false);
-            payload.put("error", message);
-            payload.put("code", code);
-            dispatchGoogleAuthToJs(payload.toString());
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
+            // Routing changes are best-effort; WebRTC keeps working regardless.
         }
     }
 
-    private void dispatchGoogleAuthToJs(String jsonString) {
+    private void dispatchNotificationPermissionResult(boolean granted) {
         runOnUiThread(() -> {
             if (this.bridge != null && this.bridge.getWebView() != null) {
-                String script = "window.__thurayaResolveGoogleAuth && window.__thurayaResolveGoogleAuth("
-                    + JSONObject.quote(jsonString) + ");";
-                this.bridge.getWebView().evaluateJavascript(script, null);
+                this.bridge.getWebView().evaluateJavascript(
+                    "window.__thurayaNotificationPermission && window.__thurayaNotificationPermission(" + granted + ");",
+                    null);
             }
         });
     }
 
-    private class GoogleAuthJsBridge {
+    private boolean hasMediaPermissions(boolean needCamera) {
+        boolean audioGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean cameraGranted = !needCamera || ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED;
+        return audioGranted && cameraGranted;
+    }
+
+    private void dispatchMediaPermissionResult(boolean granted) {
+        runOnUiThread(() -> {
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                this.bridge.getWebView().evaluateJavascript(
+                    "window.__thurayaResolveMediaPermission && window.__thurayaResolveMediaPermission(" + granted + ");",
+                    null
+                );
+            }
+        });
+    }
+
+    // Lets the WebView request RECORD_AUDIO/CAMERA at call time (Android
+    // normally requires a runtime grant before getUserMedia succeeds).
+    private class MediaPermissionBridge {
         @JavascriptInterface
-        public boolean isAvailable() {
-            return googleSignInClient != null && googleSignInLauncher != null;
+        public boolean hasPermissions(boolean needCamera) {
+            return hasMediaPermissions(needCamera);
         }
 
         @JavascriptInterface
-        public void signIn() {
+        public void requestPermissions(boolean needCamera) {
             runOnUiThread(() -> {
-                if (googleSignInClient == null || googleSignInLauncher == null) {
-                    emitGoogleError("Google Sign-In is not configured", -1);
+                java.util.List<String> pending = new java.util.ArrayList<>();
+                if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                    pending.add(Manifest.permission.RECORD_AUDIO);
+                }
+                if (needCamera && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                    != PackageManager.PERMISSION_GRANTED) {
+                    pending.add(Manifest.permission.CAMERA);
+                }
+                if (pending.isEmpty()) {
+                    dispatchMediaPermissionResult(true);
                     return;
                 }
-                googleSignInClient.signOut().addOnCompleteListener(task -> {
-                    Intent signInIntent = googleSignInClient.getSignInIntent();
-                    googleSignInLauncher.launch(signInIntent);
-                });
+                ActivityCompat.requestPermissions(
+                    MainActivity.this,
+                    pending.toArray(new String[0]),
+                    1002
+                );
             });
         }
 
         @JavascriptInterface
-        public void signOut() {
-            if (googleSignInClient != null) {
-                googleSignInClient.signOut();
+        public String getRingerMode() {
+            try {
+                AudioManager am = (AudioManager) MainActivity.this.getSystemService(AUDIO_SERVICE);
+                if (am == null) return "normal";
+                int mode = am.getRingerMode();
+                if (mode == AudioManager.RINGER_MODE_SILENT) return "silent";
+                if (mode == AudioManager.RINGER_MODE_VIBRATE) return "vibrate";
+                return "normal";
+            } catch (Throwable ignored) {
+                return "normal";
             }
+        }
+
+        @JavascriptInterface
+        public void setAudioRoute(String route) {
+            MainActivity.this.runOnUiThread(() -> applyAudioRoute(route));
+        }
+
+        @JavascriptInterface
+        public String getAudioRouteState() {
+            try {
+                AudioManager am = (AudioManager) MainActivity.this.getSystemService(AUDIO_SERVICE);
+                JSONObject state = new JSONObject();
+                state.put("bluetoothAvailable", MainActivity.this.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH));
+                state.put("bluetoothConnected", am != null && am.isBluetoothScoOn());
+                state.put("speakerOn", am != null && am.isSpeakerphoneOn());
+                return state.toString();
+            } catch (Throwable ignored) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public void startCallNotification(String callerName, boolean isVideo) {
+            MainActivity.this.runOnUiThread(() -> {
+                try {
+                    NativeState.ensureChannels(MainActivity.this);
+                    Intent open = new Intent(MainActivity.this, MainActivity.class);
+                    open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                        MainActivity.this, 4601, open,
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+                    Notification notification = new NotificationCompat.Builder(MainActivity.this, NativeState.CHANNEL_ONGOING)
+                        .setSmallIcon(R.drawable.ic_stat_thuraya)
+                        .setContentTitle(callerName == null || callerName.isEmpty() ? "الثريا" : callerName)
+                        .setContentText(isVideo ? "مكالمة فيديو جارية…" : "مكالمة صوتية جارية…")
+                        .setOngoing(true)
+                        .setSilent(true)
+                        .setCategory(NotificationCompat.CATEGORY_CALL)
+                        .setContentIntent(pi)
+                        .build();
+                    NotificationManager nm = (NotificationManager) MainActivity.this.getSystemService(NOTIFICATION_SERVICE);
+                    if (nm != null) nm.notify(NativeState.NOTIF_ONGOING, notification);
+                } catch (Throwable ignored) {
+                    // Ongoing call notification is best-effort polish.
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopCallNotification() {
+            try {
+                NotificationManager nm = (NotificationManager) MainActivity.this.getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(NativeState.NOTIF_ONGOING);
+            } catch (Throwable ignored) {
+                // ignore
+            }
+        }
+
+        @JavascriptInterface
+        public void setSessionToken(String token) {
+            NativeState.setAuthToken(MainActivity.this, token);
+        }
+
+        @JavascriptInterface
+        public void clearSessionToken() {
+            NativeState.setAuthToken(MainActivity.this, null);
+        }
+
+        @JavascriptInterface
+        public String consumeNativeTarget() {
+            return NativeState.consumePendingTarget(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String getNativePushToken() {
+            return NativeState.getFcmToken(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean isIgnoringBatteryOptimizations() {
+            try {
+                PowerManager pm = (PowerManager) MainActivity.this.getSystemService(POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(MainActivity.this.getPackageName());
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void requestIgnoreBatteryOptimizations() {
+            MainActivity.this.runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    intent.setData(Uri.parse("package:" + MainActivity.this.getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    MainActivity.this.startActivity(intent);
+                    return;
+                } catch (Throwable ignored) {
+                    // fall through to the settings list
+                }
+                try {
+                    MainActivity.this.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (Throwable ignored2) {
+                    // ignore
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean canUseFullScreenIntent() {
+            return NativeState.canUseFullScreenIntent(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void openFullScreenIntentSettings() {
+            MainActivity.this.runOnUiThread(() -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                        intent.setData(Uri.parse("package:" + MainActivity.this.getPackageName()));
+                        MainActivity.this.startActivity(intent);
+                        return;
+                    }
+                } catch (Throwable ignored) {
+                    // fall through to notification settings
+                }
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                    intent.putExtra(Settings.EXTRA_APP_PACKAGE, MainActivity.this.getPackageName());
+                    MainActivity.this.startActivity(intent);
+                } catch (Throwable ignored) {
+                    // ignore
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            MainActivity.this.runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= 33
+                    && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                        MainActivity.this, new String[] { Manifest.permission.POST_NOTIFICATIONS }, 1003);
+                } else {
+                    dispatchNotificationPermissionResult(true);
+                }
+            });
+        }
+
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 1003) {
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            dispatchNotificationPermissionResult(granted);
+            return;
+        }
+        if (requestCode == 1002) {
+            boolean cameraRequested = false;
+            boolean cameraGranted = true;
+            boolean audioGranted = false;
+            for (int i = 0; i < permissions.length; i++) {
+                boolean granted = grantResults.length > i && grantResults[i] == PackageManager.PERMISSION_GRANTED;
+                if (Manifest.permission.CAMERA.equals(permissions[i])) {
+                    cameraRequested = true;
+                    cameraGranted = granted;
+                } else if (Manifest.permission.RECORD_AUDIO.equals(permissions[i])) {
+                    audioGranted = granted;
+                }
+            }
+            dispatchMediaPermissionResult(audioGranted && (!cameraRequested || cameraGranted));
         }
     }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        registerPlugin(ThurayaGoogleAuthPlugin.class);
         super.onCreate(savedInstanceState);
-        initGoogleSignIn();
+        current = this;
+        NativeState.ensureChannels(this);
+        recordIntentTarget(getIntent());
         enableWebViewCookiesAndBridge();
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, new String[] { Manifest.permission.POST_NOTIFICATIONS }, 1001);
-            }
-        }
+        // POST_NOTIFICATIONS is requested progressively from JS after login
+        // (ThurayaMedia.requestNotificationPermission), not at cold start.
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        NativeState.setForeground(true);
+        recordIntentTarget(intent);
+        NativeState.dispatchToJs("window.__thurayaNativeResume && window.__thurayaNativeResume();");
+    }
+
+    private void recordIntentTarget(Intent intent) {
+        if (intent == null) return;
+        String type = intent.getStringExtra("targetType");
+        if (type == null) return;
+        String kind = "call".equals(type) ? "call-answer" : type;
+        NativeState.setPendingTarget(
+            this,
+            NativeState.targetJson(kind, intent.getStringExtra("chatId"), intent.getStringExtra("callId")));
     }
 
     @Override
@@ -276,8 +447,22 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        NativeState.setForeground(true);
+        NativeState.dispatchToJs("window.__thurayaNativeResume && window.__thurayaNativeResume();");
+    }
+
+    @Override
     public void onPause() {
+        NativeState.setForeground(false);
         CookieManager.getInstance().flush();
         super.onPause();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (current == this) current = null;
+        super.onDestroy();
     }
 }

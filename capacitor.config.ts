@@ -1,6 +1,6 @@
 const config = {
   appId: 'com.thuraya.messenger',
-  appName: 'الثريا',
+  appName: 'قناة الثريا',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

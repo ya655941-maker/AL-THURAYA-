@@ -8,27 +8,44 @@ import {
   ExternalLink,
   Fingerprint,
   Globe,
-  HardDrive,
   KeyRound,
   Laptop,
   Lock,
   LogOut,
   Mail,
   Moon,
+  Monitor,
   Phone,
+  Smartphone,
+  RefreshCw,
   QrCode,
   Shield,
   Sun,
   Trash2,
-  UserCheck,
+  Database,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
-import { signInWithGoogleUnified } from '../lib/firebase';
 import type { Language, PrivacyLevel, SessionItem, ThemeMode, UserProfile } from '../types';
 import { apiRequest, normalizeDigits, resolveApiUrl, uploadMediaFile } from '../utils/api';
+import { clearMediaCache, initLocalDb, localDbStats, mediaCacheStats } from '../lib/localdb';
+import { getSoundPref, setSoundPref, playReceiveSound } from '../lib/sounds';
+import { initWebPush, initNativePush } from '../lib/push';
+import {
+  nativeCanUseFullScreenIntent,
+  nativeIsIgnoringBatteryOptimizations,
+  nativeOpenFullScreenIntentSettings,
+  nativeRequestIgnoreBatteryOptimizations,
+} from '../lib/nativeBridge';
 import { sha256Client } from './AppLockGate';
 import { authenticateNativeBiometric, hasNativeBiometric } from '../utils/biometric';
 import { BrandAvatar, PWAInstallButton } from './BrandMark';
+import { QrScanner } from './QrScanner';
+import {
+  APP_UPDATE_SHOW_EVENT,
+  checkForAndroidUpdate,
+  getInstalledAppVersion,
+  isNativeAndroidApp,
+} from '../utils/appUpdate';
 
 interface SettingsViewProps {
   lang: Language;
@@ -95,12 +112,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Linked devices & blocks
   const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [storageStats, setStorageStats] = useState<{ backend: string; messages: number; outbox: number; approxBytes: number; mediaCount: number; mediaBytes: number } | null>(null);
+  const fmtBytes = (n: number): string => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+  const refreshStorageStats = async () => {
+    await initLocalDb(user.id).catch(() => undefined);
+    const [db, media] = await Promise.all([localDbStats().catch(() => null), mediaCacheStats().catch(() => null)]);
+    if (db) {
+      setStorageStats({ backend: db.backend, messages: db.messages, outbox: db.outbox, approxBytes: db.approxBytes, mediaCount: media?.count ?? 0, mediaBytes: media?.bytes ?? 0 });
+    }
+  };
+  useEffect(() => { void refreshStorageStats(); }, []);
+  const [soundSendOn, setSoundSendOn] = useState<boolean>(() => getSoundPref('send'));
+  const [soundReceiveOn, setSoundReceiveOn] = useState<boolean>(() => getSoundPref('receive'));
+  const [ignoringBattery, setIgnoringBattery] = useState(false);
+  const [canFullScreenCall, setCanFullScreenCall] = useState(false);
+  useEffect(() => {
+    if (!isNativeAndroidApp()) return;
+    setIgnoringBattery(nativeIsIgnoringBatteryOptimizations());
+    setCanFullScreenCall(nativeCanUseFullScreenIntent());
+  }, []);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+  const [installedAppVersionLabel, setInstalledAppVersionLabel] = useState('');
   const [blocks, setBlocks] = useState<Array<{ id: string; display_name: string }>>([]);
 
   // Delete account
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletePin, setDeletePin] = useState('');
-  const [googleLinkBusy, setGoogleLinkBusy] = useState(false);
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -126,6 +164,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     loadSessionsAndBlocks().catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!isNativeAndroidApp()) return;
+    getInstalledAppVersion()
+      .then((info) => {
+        if (info?.versionName) setInstalledAppVersionLabel(info.versionName);
+        else if (info) setInstalledAppVersionLabel(String(info.versionCode));
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleCheckForUpdates = async () => {
+    setCheckingAppUpdate(true);
+    try {
+      const result = await checkForAndroidUpdate(true);
+      if (!result) {
+        notify(lang === 'ar' ? 'التحديثات تتوفر تلقائياً في نسخة المتصفح' : 'Updates are automatic in the browser version');
+      } else if (result.updateAvailable) {
+        window.dispatchEvent(new CustomEvent(APP_UPDATE_SHOW_EVENT, { detail: result }));
+        notify(lang === 'ar' ? 'يتوفر تحديث جديد — أكمل التحديث من النافذة الظاهرة' : 'A new update is available — complete it from the popup');
+      } else {
+        notify(
+          lang === 'ar'
+            ? `أنت على أحدث نسخة (${result.latest.versionName})`
+            : `You are on the latest version (${result.latest.versionName})`
+        );
+      }
+    } catch {
+      notify(lang === 'ar' ? 'تعذّر التحقق من التحديثات. تحقق من الإنترنت ثم حاول مجدداً.' : 'Could not check for updates. Check your connection and try again.', true);
+    } finally {
+      setCheckingAppUpdate(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -179,7 +250,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       onUserUpdated(res.user);
       setNewPin('');
-      notify(lang === 'ar' ? 'تم تفعيل التحقق بخطوتين وحفظ PIN مشفراً على الخادم' : '2FA PIN enabled securely');
+      notify(lang === 'ar' ? 'تم تفعيل التحقق بخطوتين وحفظ PIN بأمان على الخادم' : '2FA PIN enabled securely');
     } catch (err) {
       notify((err as Error).message, true);
     }
@@ -355,6 +426,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     notify(lang === 'ar' ? 'تم تفعيل بصمة الهاتف بنجاح' : 'Device biometrics enabled');
   };
 
+  const friendlySessionOs = (s: SessionItem): string => {
+    const hay = `${s.device_os || ''} ${s.device_name || ''}`.toLowerCase();
+    if (hay.includes('android')) return 'Android';
+    if (hay.includes('iphone') || hay.includes('ipad') || hay.includes('ios')) return 'iOS';
+    if (hay.includes('windows')) return 'Windows';
+    if (hay.includes('macintosh') || hay.includes('mac os') || hay.includes('macos')) return 'macOS';
+    if (hay.includes('linux')) return 'Linux';
+    return s.device_os || '';
+  };
+
   const handleRevokeSession = async (id: string) => {
     await apiRequest(`/api/sessions/${id}`, { method: 'DELETE' });
     await loadSessionsAndBlocks();
@@ -373,24 +454,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onLogout();
     } catch (err) {
       notify((err as Error).message, true);
-    }
-  };
-
-  const handleLinkGoogleAccount = async () => {
-    setGoogleLinkBusy(true);
-    try {
-      const googleRes = await signInWithGoogleUnified(lang);
-      if (!googleRes) return;
-      const res = await apiRequest<{ ok: boolean; user: UserProfile }>('/api/profile/google/link', {
-        method: 'POST',
-        body: { idToken: googleRes.idToken },
-      });
-      onUserUpdated(res.user);
-      notify(lang === 'ar' ? 'تم ربط حساب Google بنجاح' : 'Google account linked successfully');
-    } catch (err) {
-      notify((err as Error).message, true);
-    } finally {
-      setGoogleLinkBusy(false);
     }
   };
 
@@ -502,34 +565,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </form>
 
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap">
-          <div className="space-y-0.5">
-            <div className="text-sm font-semibold">
-              {user.google_uid ? dict.googleLinked : dict.linkGoogleAccount}
-            </div>
-            <div className="text-xs text-slate-500">
-              {user.google_email
-                ? user.google_email
-                : lang === 'ar'
-                  ? 'اربط حساب Google لتسجيل الدخول السريع دون تكرار حسابك'
-                  : 'Link Google for fast sign-in to this same account'}
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={googleLinkBusy}
-            onClick={handleLinkGoogleAccount}
-            className="min-h-[42px] px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-[#1A262D] disabled:opacity-60"
-          >
-            {googleLinkBusy
-              ? '...'
-              : user.google_uid
-                ? lang === 'ar'
-                  ? 'تحديث حساب Google'
-                  : 'Change Google'
-                : dict.linkGoogleAccount}
-          </button>
-        </div>
       </section>
 
       {/* 2. Two-Step Verification (Google Authenticator TOTP + 6-Digit PIN) */}
@@ -883,6 +918,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ['privacyAvatar', lang === 'ar' ? 'من يرى الصورة الشخصية' : 'Profile Photo', user.privacy_avatar],
               ['privacyStatus', lang === 'ar' ? 'من يرى النبذة والحالة' : 'Bio & Status', user.privacy_status],
               ['privacyLastSeen', lang === 'ar' ? 'من يرى آخر ظهور' : 'Last Seen', user.privacy_last_seen],
+              ['privacyOnline', lang === 'ar' ? 'من يرى حالة الاتصال (متصل الآن)' : 'Who can see you are online', user.privacy_online || 'everyone'],
               ['privacyGroups', lang === 'ar' ? 'من يضيفني للمجموعات' : 'Group Invites', user.privacy_groups],
             ] as Array<[string, string, PrivacyLevel]>
           ).map(([field, label, val]) => (
@@ -898,6 +934,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <option value="nobody">{lang === 'ar' ? 'لا أحد' : 'Nobody'}</option>
               </select>
             </div>
+          ))}
+        </div>
+
+        <div className="space-y-2.5 pt-1">
+          {([
+            ['readReceiptsEnabled', lang === 'ar' ? 'إرسال تأكيدات القراءة' : 'Send read receipts', user.read_receipts_enabled !== 0, lang === 'ar' ? 'عند الإيقاف لن تصل علامة «مقروء» للآخرين، ولن ترى مقروءَ رسائلهم' : 'When off, others will not see your reads — and you will not see theirs'],
+            ['typingVisibility', lang === 'ar' ? 'إظهار مؤشر «يكتب الآن»' : 'Show “typing…” indicator', user.typing_visibility !== 0, ''],
+            ['voiceIndicatorEnabled', lang === 'ar' ? 'إظهار مؤشر «يسجّل صوتياً»' : 'Show “recording…” indicator', user.voice_indicator_enabled !== 0, ''],
+          ] as Array<[string, string, boolean, string]>).map(([key, label, checked, hint]) => (
+            <label key={key} className="flex items-center justify-between gap-3 text-sm py-1 cursor-pointer">
+              <span>
+                {label}
+                {hint ? <span className="block text-[11px] text-slate-500 mt-0.5">{hint}</span> : null}
+              </span>
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={(e) => handlePatchPrivacy({ [key]: e.target.checked })}
+                className="w-4 h-4 accent-[#0D5C54] shrink-0"
+              />
+            </label>
           ))}
         </div>
 
@@ -983,34 +1040,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {lang === 'ar' ? 'إنهاء جميع الجلسات الأخرى' : 'Terminate Other Sessions'}
           </button>
         </div>
-        <div className="divide-y divide-slate-100 dark:divide-slate-800">
-          {sessions.map((s) => (
-            <div key={s.id} className="py-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-semibold flex items-center gap-2">
-                  <span>{s.device_name}</span>
-                  {s.isCurrent && (
-                    <span className="text-xs text-emerald-600 dark:text-emerald-400">
-                      · {lang === 'ar' ? 'الجهاز الحالي' : 'Current'}
-                    </span>
-                  )}
-                </div>
-                <div className="text-xs text-slate-500 font-mono-tabular">
-                  {s.device_os} · {s.ip_address || 'IP'} ·{' '}
-                  {new Date(s.last_active_at).toLocaleString(lang === 'ar' ? 'ar-SA' : 'en-US')}
-                </div>
-              </div>
-              {!s.isCurrent && (
-                <button
-                  type="button"
-                  onClick={() => handleRevokeSession(s.id)}
-                  className="min-h-[38px] px-3 rounded-xl text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
-                >
-                  {lang === 'ar' ? 'إنهاء' : 'Revoke'}
-                </button>
-              )}
+
+        <div className="rounded-xl bg-[#0D5C54]/5 dark:bg-[#1F9D8B]/10 border border-[#0D5C54]/15 dark:border-[#1F9D8B]/20 p-3.5 flex items-center justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold flex items-center gap-2">
+              <QrCode className="w-4 h-4 text-[#0D5C54] dark:text-[#1F9D8B]" />
+              <span>{lang === 'ar' ? 'ربط متصفح عبر QR' : 'Link a Browser via QR'}</span>
             </div>
-          ))}
+            <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+              {lang === 'ar'
+                ? 'امسح رمز QR الذي يظهر في متصفح الحاسوب لتسجيل الدخول هناك بحسابك نفسه بأمان ودون كلمة مرور.'
+                : 'Scan the QR code shown in your computer browser to sign in there with your account, securely and without a password.'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setQrScannerOpen(true)}
+            className="min-h-[42px] px-4 rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] text-white text-xs font-semibold shrink-0"
+          >
+            {lang === 'ar' ? 'مسح رمز QR' : 'Scan QR Code'}
+          </button>
+        </div>
+
+        {qrScannerOpen && <QrScanner lang={lang} onClose={() => setQrScannerOpen(false)} notify={notify} />}
+
+        <div className="divide-y divide-slate-100 dark:divide-slate-800">
+          {sessions.map((s) => {
+            const osLabel = friendlySessionOs(s);
+            const SessionIcon = osLabel === 'Android' || osLabel === 'iOS' ? Smartphone : Monitor;
+            const showOs = Boolean(osLabel) && osLabel !== s.device_name;
+            return (
+              <div key={s.id} className="py-3.5 flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-[#0D5C54]/10 dark:bg-[#1F9D8B]/15 flex items-center justify-center shrink-0">
+                  <SessionIcon className="w-5 h-5 text-[#0D5C54] dark:text-[#1F9D8B]" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold truncate">{s.device_name || osLabel}</span>
+                    {s.isCurrent && (
+                      <span className="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-600/10 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25">
+                        {lang === 'ar' ? 'الجهاز الحالي' : 'This device'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5 truncate">
+                    {showOs ? `${osLabel} · ` : ''}
+                    {lang === 'ar' ? 'آخر ظهور' : 'Last active'}:{' '}
+                    {new Date(s.last_active_at).toLocaleString(lang === 'ar' ? 'ar-SA' : 'en-US', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                    })}
+                  </div>
+                </div>
+                {!s.isCurrent && (
+                  <button
+                    type="button"
+                    onClick={() => handleRevokeSession(s.id)}
+                    className="min-h-[38px] px-3 rounded-xl text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
+                  >
+                    {lang === 'ar' ? 'إنهاء' : 'Revoke'}
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -1123,6 +1216,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {(
             [
               ['notifMessages', lang === 'ar' ? 'إشعارات الرسائل' : 'Message Notifications', user.notif_messages === 1],
+              ['notifGroups', lang === 'ar' ? 'إشعارات المجموعات' : 'Group Notifications', (user.notif_groups ?? 1) === 1],
               ['notifCalls', lang === 'ar' ? 'إشعارات المكالمات الواردة' : 'Incoming Call Alerts', user.notif_calls === 1],
               ['notifStatuses', lang === 'ar' ? 'إشعارات الحالات' : 'Status Updates', user.notif_statuses === 1],
             ] as Array<[string, string, boolean]>
@@ -1137,41 +1231,166 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
             </label>
           ))}
-          {typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'granted' && (
+          {(
             <button
               type="button"
               onClick={() => {
-                Notification.requestPermission()
-                  .then((perm) => {
+                if (isNativeAndroidApp()) {
+                  void initNativePush(() => {});
+                  notify(lang === 'ar' ? 'طلبنا تفعيل إشعارات الهاتف. أكّد السماح إذا ظهرت نافذة النظام.' : 'Notification permission requested. Allow it in the system prompt.');
+                } else if (typeof Notification !== 'undefined') {
+                  Notification.requestPermission().then((perm) => {
                     if (perm === 'granted') {
-                      notify(lang === 'ar' ? 'تم تفعيل إشعارات الجهاز بنجاح' : 'Device notifications enabled');
-                    } else {
-                      notify(lang === 'ar' ? 'تم رفض إذن الإشعارات من المتصفح' : 'Notification permission denied', true);
-                    }
-                  })
-                  .catch(() => {});
+                      notify(lang === 'ar' ? 'تم تفعيل إشعارات الجهاز' : 'Device notifications enabled');
+                      void initWebPush();
+                    } else notify(lang === 'ar' ? 'لم يسمح المتصفح بالإشعارات' : 'Notifications were not allowed', true);
+                  }).catch(() => notify(lang === 'ar' ? 'تعذر طلب إذن الإشعارات' : 'Could not request notification permission', true));
+                }
               }}
               className="mt-1 min-h-[38px] px-3 rounded-xl border border-[#0D5C54]/40 text-[#0D5C54] dark:text-[#1F9D8B] text-xs font-semibold hover:bg-[#0D5C54]/10 transition-colors"
             >
-              {lang === 'ar' ? 'تفعيل إذن الإشعارات على هذا الجهاز' : 'Enable Device Notification Permission'}
+              {lang === 'ar' ? 'تفعيل / إعادة تفعيل إشعارات الهاتف' : 'Enable / Re-enable device notifications'}
             </button>
+          )}
+          <button type="button" onClick={() => playReceiveSound()} className="w-full min-h-[42px] rounded-xl bg-gradient-to-r from-[#0D5C54] to-[#168A78] text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-sm">
+            <Bell className="w-4 h-4" />
+            {lang === 'ar' ? 'تجربة نغمة إشعار الثريا' : 'Preview AL THURAYA notification tone'}
+          </button>
+          <label className="flex items-center justify-between text-sm py-1 cursor-pointer">
+            <span>{lang === 'ar' ? 'صوت إرسال الرسائل' : 'Sent-message sound'}</span>
+            <input
+              type="checkbox"
+              checked={soundSendOn}
+              onChange={(e) => {
+                setSoundSendOn(e.target.checked);
+                setSoundPref('send', e.target.checked);
+              }}
+              className="w-4 h-4 accent-[#0D5C54]"
+            />
+          </label>
+          <label className="flex items-center justify-between text-sm py-1 cursor-pointer">
+            <span>{lang === 'ar' ? 'صوت استلام الرسائل' : 'Received-message sound'}</span>
+            <input
+              type="checkbox"
+              checked={soundReceiveOn}
+              onChange={(e) => {
+                setSoundReceiveOn(e.target.checked);
+                setSoundPref('receive', e.target.checked);
+              }}
+              className="w-4 h-4 accent-[#0D5C54]"
+            />
+          </label>
+          {isNativeAndroidApp() && (
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  nativeRequestIgnoreBatteryOptimizations();
+                  window.setTimeout(() => setIgnoringBattery(nativeIsIgnoringBatteryOptimizations()), 900);
+                }}
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#0D5C54]/40 text-[#0D5C54] dark:text-[#1F9D8B] text-xs font-semibold hover:bg-[#0D5C54]/10 transition-colors"
+              >
+                {ignoringBattery
+                  ? lang === 'ar'
+                    ? 'إشعارات موثوقة مفعّلة (مستثنى من البطارية)'
+                    : 'Reliable notifications on (battery exempt)'
+                  : lang === 'ar'
+                    ? 'تفعيل إشعارات موثوقة عند إغلاق التطبيق'
+                    : 'Enable reliable notifications when app is closed'}
+              </button>
+              <button
+                type="button"
+                onClick={() => nativeOpenFullScreenIntentSettings()}
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#0D5C54]/40 text-[#0D5C54] dark:text-[#1F9D8B] text-xs font-semibold hover:bg-[#0D5C54]/10 transition-colors"
+              >
+                {canFullScreenCall
+                  ? lang === 'ar'
+                    ? 'شاشة مكالمة كاملة مفعّلة'
+                    : 'Full-screen call screen enabled'
+                  : lang === 'ar'
+                    ? 'تفعيل شاشة المكالمة فوق التطبيقات الأخرى'
+                    : 'Enable full-screen incoming call display'}
+              </button>
+            </div>
           )}
         </div>
 
-        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-          <span className="flex items-center gap-2">
-            <HardDrive className="w-4 h-4" />
-            <span>
-              {lang === 'ar'
-                ? 'تخزين مفاتيح التشفير: IndexedDB محلي على جهازك فقط'
-                : 'Encryption Keys: Stored locally in device IndexedDB'}
-            </span>
-          </span>
-          <span className="flex items-center gap-1 text-emerald-600">
-            <UserCheck className="w-4 h-4" />
-            <span>ECDH P-256</span>
-          </span>
+      </section>
+
+      {isNativeAndroidApp() && (
+        <section className="rounded-2xl bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0">
+              <h3 className="font-bold text-base flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 text-[#0D5C54] dark:text-[#1F9D8B]" />
+                <span>{lang === 'ar' ? 'نسخة التطبيق والتحديثات' : 'App Version & Updates'}</span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                {lang === 'ar'
+                  ? 'يتحقق التطبيق تلقائياً عند فتحه من وجود نسخة أحدث، ويمكنك التحقق يدوياً الآن.'
+                  : 'The app automatically checks for a newer version when opened. You can also check manually now.'}
+                {installedAppVersionLabel && (
+                  <>
+                    {' '}
+                    {lang === 'ar' ? 'النسخة المثبتة:' : 'Installed version:'}{' '}
+                    <span className="font-mono-tabular font-semibold" dir="ltr">{installedAppVersionLabel}</span>
+                  </>
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={checkingAppUpdate}
+              onClick={() => void handleCheckForUpdates()}
+              className="min-h-[42px] px-4 rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] text-white text-xs font-semibold disabled:opacity-60 shrink-0"
+            >
+              {checkingAppUpdate ? '...' : lang === 'ar' ? 'التحقق من وجود تحديث' : 'Check for Update'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* 6b. Local Storage (this device) */}
+      <section className="rounded-2xl bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+        <div className="flex items-center gap-2.5">
+          <Database className="w-5 h-5 text-[#0D5C54] dark:text-[#1F9D8B]" />
+          <h3 className="font-bold text-base">{lang === 'ar' ? 'التخزين على هذا الجهاز' : 'Storage on this device'}</h3>
         </div>
+        {storageStats ? (
+          <div className="space-y-1.5 text-sm">
+            <div className="flex items-center justify-between"><span className="text-slate-500">{lang === 'ar' ? 'قاعدة البيانات المحلية' : 'Local database'}</span><span className="font-medium">{storageStats.backend === 'sqlite' ? (lang === 'ar' ? 'SQLite على الجهاز' : 'On-device SQLite') : storageStats.backend === 'indexeddb' ? (lang === 'ar' ? 'IndexedDB في المتصفح' : 'Browser IndexedDB') : lang === 'ar' ? 'ذاكرة مؤقتة (غير دائمة)' : 'Temporary memory'}</span></div>
+            <div className="flex items-center justify-between"><span className="text-slate-500">{lang === 'ar' ? 'الرسائل المحفوظة محلياً' : 'Messages stored locally'}</span><span className="font-medium">{storageStats.messages}</span></div>
+            <div className="flex items-center justify-between"><span className="text-slate-500">{lang === 'ar' ? 'رسائل بانتظار الإرسال' : 'Messages waiting to send'}</span><span className="font-medium">{storageStats.outbox}</span></div>
+            <div className="flex items-center justify-between"><span className="text-slate-500">{lang === 'ar' ? 'حجم قاعدة البيانات التقريبي' : 'Approx. database size'}</span><span className="font-medium">{fmtBytes(storageStats.approxBytes)}</span></div>
+            <div className="flex items-center justify-between"><span className="text-slate-500">{lang === 'ar' ? 'وسائط محفوظة على الجهاز' : 'Media saved on device'}</span><span className="font-medium">{storageStats.mediaCount} · {fmtBytes(storageStats.mediaBytes)}</span></div>
+          </div>
+        ) : (
+          <p className="text-sm text-slate-500">...</p>
+        )}
+        <div className="text-xs text-slate-500 space-y-1.5 leading-relaxed">
+          <p>{lang === 'ar' ? 'القاعدة المحلية للعرض والمزامنة على هذا الجهاز فقط، وليست نسخة احتياطية. النسخ الاحتياطية الحقيقية على الخادم.' : 'The local database is for display/sync on this device only — it is not a backup. Real backups live on the server.'}</p>
+          <p>{lang === 'ar' ? 'وسائط الخادم مؤقتة: تُحذف بعد تنزيل المستلم وتأكيده الحفظ على جهازه، أو بعد انتهاء مهلة الاحتفاظ إن لم ينزّلها أحد. في هذه المرحلة تبقى النصوص على الخادم.' : 'Server media is temporary: deleted after the recipient downloads it and confirms saving on their device, or after the retention period if nobody downloads it. In this phase message text remains on the server.'}</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => void refreshStorageStats()} className="min-h-[40px] px-4 rounded-xl border border-[#0D5C54]/40 text-[#0D5C54] dark:text-[#1F9D8B] text-xs font-semibold hover:bg-[#0D5C54]/10 transition-colors">
+            {lang === 'ar' ? 'تحديث الأرقام' : 'Refresh numbers'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void clearMediaCache().then(() => {
+                void refreshStorageStats();
+                notify(lang === 'ar' ? 'تم مسح كاش الوسائط المحلي — المحادثات والنصوص كما هي' : 'Local media cache cleared — chats untouched');
+              });
+            }}
+            className="min-h-[40px] px-4 rounded-xl border border-red-300 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+          >
+            {lang === 'ar' ? 'مسح كاش الوسائط فقط' : 'Clear media cache only'}
+          </button>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          {lang === 'ar' ? 'مسح الكاش يحذف النسخ المحلية من الوسائط على هذا الجهاز فقط، ولا يحذف الرسائل أو المحادثات، ولا يؤثر في نسخ المستلمين.' : 'Clearing the cache removes local media copies on this device only; it does not delete messages or chats, nor recipients’ copies.'}
+        </p>
       </section>
 
       {/* 7. Logout & Delete Account */}

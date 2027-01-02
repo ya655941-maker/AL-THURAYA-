@@ -8,9 +8,10 @@ android {
         applicationId "com.thuraya.messenger"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        // CI passes -PTHURAYA_VERSION_CODE / -PTHURAYA_VERSION_NAME so each Play upload increases.
-        versionCode project.hasProperty('THURAYA_VERSION_CODE') ? THURAYA_VERSION_CODE.toInteger() : 2
-        versionName project.hasProperty('THURAYA_VERSION_NAME') ? THURAYA_VERSION_NAME : "1.0.2"
+        // Keep these defaults in sync with app-update.json (served at /api/app/latest).
+        // CI may override with -PTHURAYA_VERSION_CODE / -PTHURAYA_VERSION_NAME.
+        versionCode project.hasProperty('THURAYA_VERSION_CODE') ? THURAYA_VERSION_CODE.toInteger() : 7
+        versionName project.hasProperty('THURAYA_VERSION_NAME') ? THURAYA_VERSION_NAME : "1.2.3"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
@@ -56,8 +57,7 @@ dependencies {
     implementation "androidx.core:core-ktx:$androidxCoreVersion"
     implementation "androidx.biometric:biometric:1.1.0"
     implementation platform('com.google.firebase:firebase-bom:33.7.0')
-    implementation 'com.google.firebase:firebase-auth'
-    implementation 'com.google.android.gms:play-services-auth:21.3.0'
+    implementation 'com.google.firebase:firebase-messaging'
     implementation project(':capacitor-android')
     implementation project(':capacitor-cordova-android-plugins')
     testImplementation "junit:junit:$junitVersion"

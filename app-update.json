@@ -1,0 +1,20 @@
+{
+  "versionCode": 11,
+  "versionName": "1.2.7",
+  "apkUrl": "/al-thuraya.apk?v=11",
+  "mandatory": false,
+  "minSupportedVersionCode": 1,
+  "publishedAt": "2027-01-02",
+  "releaseNotes": {
+    "ar": [
+      "الشارات الرسمية الموثقة تظهر الآن في المحادثات: شارة ذهبية للمؤسس وشارات للإدارة والحسابات الموثقة بجانب الاسم",
+      "تحديث إعدادات إشعارات Firebase في التطبيق (مشروع al-thuraya-82aeb) استعداداً لتفعيل الإشعارات الفورية الكاملة",
+      "إصلاحات وتحسينات عامة على الاستقرار"
+    ],
+    "en": [
+      "Official verified badges now appear in chats: a golden founder badge and badges for administration and verified accounts next to names",
+      "Updated Firebase push configuration in the app (project al-thuraya-82aeb) ahead of full push activation",
+      "General stability fixes and improvements"
+    ]
+  }
+}

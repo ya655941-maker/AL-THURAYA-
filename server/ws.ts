@@ -38,6 +38,24 @@ function replayPendingCalls(userId: string, send: (serialized: string) => void):
   }
 }
 
+export function cancelPendingCall(callId: string): void {
+  pendingCalls.delete(callId);
+}
+
+export function getPendingCallForUser(
+  userId: string
+): { payload: Record<string, unknown>; ice: unknown[] } | null {
+  const now = Date.now();
+  for (const [callId, pending] of pendingCalls) {
+    if (pending.expiresAt <= now) {
+      pendingCalls.delete(callId);
+      continue;
+    }
+    if (pending.calleeId === userId) return { payload: pending.payload, ice: pending.ice };
+  }
+  return null;
+}
+
 export function issueWsTicket(userId: string, sessionId: string): string {
   const ticket = generateToken();
   wsTickets.set(ticket, {
@@ -175,16 +193,22 @@ async function broadcastPresence(userId: string, online: boolean): Promise<void>
     )
     .all(userId, userId) as Array<{ user_id: string }>;
 
-  const user = await db.prepare('SELECT privacy_last_seen, last_seen_at FROM users WHERE id = ?').get(userId) as
-    | { privacy_last_seen: string; last_seen_at: number }
-    | undefined;
+  let user: { privacy_last_seen: string; privacy_online?: string; last_seen_at: number } | undefined;
+  try {
+    user = await db.prepare('SELECT privacy_last_seen, privacy_online, last_seen_at FROM users WHERE id = ?').get(userId) as typeof user;
+  } catch {
+    user = await db.prepare('SELECT privacy_last_seen, last_seen_at FROM users WHERE id = ?').get(userId) as typeof user;
+  }
   if (!user || user.privacy_last_seen === 'nobody') return;
 
   for (const peer of peerRows) {
     if (!await isBlockedBetween(userId, peer.user_id)) {
+      const onlineSetting = String(user.privacy_online || user.privacy_last_seen || 'everyone');
+      const onlineVisible =
+        onlineSetting === 'everyone' || (onlineSetting === 'contacts' && (await hasSharedChat(peer.user_id, userId)));
       broadcastToUser(peer.user_id, 'presence:update', {
         userId,
-        online,
+        online: online && onlineVisible,
         lastSeenAt: user.last_seen_at,
       });
     }
@@ -231,13 +255,18 @@ async function processRealtimeEvent(
   event: string,
   payload: Record<string, unknown>
 ): Promise<void> {
-  if (event === 'typing:start' || event === 'typing:stop') {
+  if (event === 'typing:start' || event === 'typing:stop' || event === 'recording:start' || event === 'recording:stop') {
     const chatId = String(payload.chatId || '');
     if (!chatId) return;
     const isMember = await db
       .prepare('SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?')
       .get(chatId, userId);
     if (!isMember) return;
+    const senderPrefs = await db
+      .prepare('SELECT typing_visibility, voice_indicator_enabled FROM users WHERE id = ?')
+      .get(userId) as { typing_visibility?: number; voice_indicator_enabled?: number } | undefined;
+    if (event.startsWith('typing:') && senderPrefs && Number(senderPrefs.typing_visibility) === 0) return;
+    if (event.startsWith('recording:') && senderPrefs && Number(senderPrefs.voice_indicator_enabled) === 0) return;
     const members = await db
       .prepare('SELECT user_id FROM chat_members WHERE chat_id = ? AND user_id != ?')
       .all(chatId, userId) as Array<{ user_id: string }>;

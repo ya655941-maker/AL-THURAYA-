@@ -28,7 +28,12 @@ export interface UserProfile {
   privacy_status: PrivacyLevel;
   privacy_last_seen: PrivacyLevel;
   privacy_groups: PrivacyLevel;
+  privacy_online?: PrivacyLevel;
+  read_receipts_enabled?: number;
+  typing_visibility?: number;
+  voice_indicator_enabled?: number;
   notif_messages: number;
+  notif_groups?: number;
   notif_calls: number;
   notif_statuses: number;
   language: Language;
@@ -65,6 +70,8 @@ export interface ChatMessage {
   replyToId: string | null;
   replyPreview: {
     id: string;
+    senderId: string;
+    isEncrypted: boolean;
     content: string;
     type: string;
     senderName: string;
@@ -86,6 +93,12 @@ export interface ChatMessage {
   createdAt: number;
   editedAt: number | null;
   receipts: MessageReceipt[];
+  reactions?: Array<{ emoji: string; count: number; mine: boolean }>;
+  clientId?: string | null;
+  mediaDeleted?: number | null;
+  mediaExpiresAt?: number | null;
+  /** Local-only delivery state for optimistic/outbox messages. */
+  deliveryState?: 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
 }
 
 export interface ChatSummary {
@@ -148,7 +161,6 @@ export interface SessionItem {
   id: string;
   device_name: string;
   device_os: string;
-  ip_address: string;
   is_verified_2fa: number;
   last_active_at: number;
   created_at: number;

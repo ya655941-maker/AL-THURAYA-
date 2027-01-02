@@ -1,4 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
-    android:src="@drawable/thuraya_icon"
-    android:gravity="center" />
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path android:fillColor="#071A3B" android:pathData="M0,0h512v512h-512z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#D99A27" android:strokeWidth="8"
+        android:pathData="M256,82 A174,174 0,1 1,255.9 82 M40,256 C105,145 407,90 472,256 C407,422 105,367 40,256"/>
+    <group android:scaleX="1.13" android:scaleY="1.13" android:pivotX="256" android:pivotY="256">
+        <path android:fillColor="#F8D66D" android:strokeColor="#FFF0A5" android:strokeWidth="5"
+            android:pathData="M256,58 L286,207 L435,256 L286,286 L256,454 L226,286 L77,256 L226,207 Z"/>
+        <path android:fillColor="#09224B" android:strokeColor="#F8D66D" android:strokeWidth="4"
+            android:pathData="M256,104 L272,226 L394,256 L272,272 L256,408 L240,272 L118,256 L240,226 Z"/>
+        <path android:fillColor="#E8B94D" android:pathData="M256,166 L274,238 L346,256 L274,274 L256,346 L238,274 L166,256 L238,238 Z"/>
+        <path android:fillColor="#FFF9D8" android:pathData="M267,256a11,11 0,1 1,-22 0a11,11 0,1 1,22 0"/>
+    </group>
+</vector>

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
 import {
   CircleDot,
   Globe,
@@ -14,6 +15,8 @@ import {
 import { AdminConsole } from './components/AdminConsole';
 import { AppLockGate } from './components/AppLockGate';
 import { AuthScreen } from './components/AuthScreen';
+import { AppUpdatePrompt } from './components/AppUpdatePrompt';
+import { PublicHome } from './components/PublicHome';
 import { AppLogo, BrandAvatar, PWAInstallButton } from './components/BrandMark';
 import { CallOverlay, type ActiveCallSession } from './components/CallOverlay';
 import { CallsView } from './components/CallsView';
@@ -23,13 +26,26 @@ import { SettingsView } from './components/SettingsView';
 import { StatusView } from './components/StatusView';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { t } from './i18n/translations';
-import { signOutGoogleSafely } from './lib/firebase';
-import { initNativePush, unregisterNativePush } from './lib/push';
+import { initNativePush, initWebPush, unregisterNativePush } from './lib/push';
+import { playReceiveSound } from './lib/sounds';
+import { nativeConsumeTarget, nativeSyncSessionToken } from './lib/nativeBridge';
 import type { ChatMessage, ChatSummary, Language, PeerUser, ThemeMode, TwoFaMethods, UserProfile } from './types';
-import { apiRequest, resolveApiUrl, resolveWsOrigin, setAuthToken } from './utils/api';
-import { ensureUserE2EEKeypair } from './utils/e2ee';
+import { apiRequest, getAuthToken, isNativeApkShell, resolveApiUrl, resolveWsOrigin, setAuthToken } from './utils/api';
 
 type ActiveTab = 'chats' | 'statuses' | 'calls' | 'settings' | 'admin';
+
+const WEB_APP_PATHS = new Set(['/web', '/app', '/browser']);
+
+function getPublicRoute(): 'public-home' | 'app' {
+  if (typeof window === 'undefined') return 'app';
+  if (isNativeApkShell()) return 'app';
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/' || path === '/home' || path === '/landing') return 'public-home';
+  if (WEB_APP_PATHS.has(path) || path.startsWith('/web/') || path.startsWith('/app/') || path.startsWith('/browser/')) {
+    return 'app';
+  }
+  return 'app';
+}
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -65,6 +81,7 @@ export default function App() {
   const [realtimeTransport, setRealtimeTransport] = useState<'websocket' | 'sse' | null>(null);
   const [wsSyncTick, setWsSyncTick] = useState(0);
   const [typingMap, setTypingMap] = useState<Record<string, string[]>>({});
+  const [recordingMap, setRecordingMap] = useState<Record<string, string[]>>({});
 
   // Real-time event streams
   const [incomingMessages, setIncomingMessages] = useState<ChatMessage[]>([]);
@@ -86,14 +103,11 @@ export default function App() {
   activeCallRef.current = activeCall;
   const userRef = useRef<UserProfile | null>(null);
   userRef.current = user;
+  const chatsRef = useRef<ChatSummary[]>([]);
+  chatsRef.current = chats;
+  const playedSoundIdsRef = useRef<Set<string>>(new Set());
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChatId;
-  const typingTimersRef = useRef<Map<string, number>>(new Map());
-
-  useEffect(() => () => {
-    for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
-    typingTimersRef.current.clear();
-  }, []);
 
   const showBrowserNotification = useCallback((title: string, body: string, tag: string) => {
     try {
@@ -133,7 +147,7 @@ export default function App() {
       twoFaMethods?: TwoFaMethods;
       periodicPinDue?: boolean;
       user: UserProfile & { hasRecoveryEmail?: boolean };
-    }>('/api/auth/me', { timeoutMs: 10000 })
+    }>('/api/auth/me')
       .then((res) => {
         if (res.requires2FA) {
           setRequires2FA(true);
@@ -165,6 +179,47 @@ export default function App() {
     }
   }, []);
 
+  // Surface a still-ringing call (e.g. answered from the native lock-screen
+  // call UI while the socket was already connected and no replay was sent).
+  const fetchPendingCallIntoUi = useCallback(async () => {
+    if (activeCallRef.current) return;
+    try {
+      const res = await apiRequest<{
+        pending: (Record<string, unknown> & { ice?: Array<Record<string, unknown>> }) | null;
+      }>('/api/calls/pending');
+      const pending = res.pending;
+      if (!pending || !pending.callId) return;
+      setActiveCall({
+        callId: String(pending.callId),
+        direction: 'incoming',
+        callType: pending.callType === 'video' ? 'video' : 'audio',
+        peerId: String(pending.callerId || ''),
+        peerName: String(pending.callerName || ''),
+        peerAvatar: String(pending.callerAvatar || ''),
+        status: 'ringing',
+        incomingOffer: (pending.offer as RTCSessionDescriptionInit) || undefined,
+      });
+      const ice = Array.isArray(pending.ice) ? pending.ice : [];
+      if (ice.length > 0) {
+        setWsSignalQueue((prev) => [...prev.slice(-300), ...ice.map((payload) => ({ event: 'call:ice', payload }))]);
+      }
+    } catch {
+      // No pending call or transient failure: stay put quietly.
+    }
+  }, []);
+
+  const consumeNativeTargetNow = useCallback(async () => {
+    const target = nativeConsumeTarget();
+    if (!target) return;
+    if (target.kind === 'message' && target.chatId) {
+      setActiveTab('chats');
+      setActiveChatId(target.chatId);
+    } else if (target.kind === 'call-answer') {
+      setActiveTab('calls');
+      await fetchPendingCallIntoUi();
+    }
+  }, [fetchPendingCallIntoUi]);
+
   // Register this device for FCM push (Android app only) once signed in.
   useEffect(() => {
     if (!user || requires2FA) return;
@@ -174,25 +229,82 @@ export default function App() {
         setActiveChatId(target.chatId);
       } else if (target.type === 'call') {
         setActiveTab('calls');
+        void fetchPendingCallIntoUi();
       }
     });
-  }, [user?.id, requires2FA]);
+    void initWebPush();
+    void consumeNativeTargetNow();
+    nativeSyncSessionToken(getAuthToken());
+  }, [user?.id, requires2FA, fetchPendingCallIntoUi, consumeNativeTargetNow]);
 
-  // Ensure E2EE keys + load chats when authenticated
+  // Foreground FCM deliveries (from the native messaging service) and
+  // lock-screen call answers ground here; Web Push taps arrive via the
+  // service-worker message channel.
+  useEffect(() => {
+    window.__thurayaPushReceived = (payload) => {
+      if (payload.type !== 'message') return;
+      const chatId = payload.chatId || '';
+      const messageId = payload.messageId || '';
+      if (!chatId || activeChatIdRef.current === chatId) return;
+      if (userRef.current?.notif_messages !== 1) return;
+      const chat = chatsRef.current.find((c) => c.id === chatId);
+      if (chat && chat.mutedUntil > Date.now()) return;
+      if (messageId) {
+        if (playedSoundIdsRef.current.has(messageId)) return;
+        playedSoundIdsRef.current.add(messageId);
+        if (playedSoundIdsRef.current.size > 300) {
+          playedSoundIdsRef.current.delete(playedSoundIdsRef.current.values().next().value as string);
+        }
+      }
+      playReceiveSound();
+    };
+    window.__thurayaNativeResume = () => {
+      void consumeNativeTargetNow();
+    };
+    const onSwMessage = (event: Event) => {
+      const data = (event as MessageEvent).data as
+        | { type?: string; data?: { type?: string; chatId?: string } }
+        | undefined;
+      if (data?.type !== 'thuraya-push-open' || !data.data) return;
+      if (data.data.chatId) {
+        setActiveTab('chats');
+        setActiveChatId(data.data.chatId);
+      } else if (data.data.type === 'call') {
+        setActiveTab('calls');
+        void fetchPendingCallIntoUi();
+      }
+    };
+    navigator.serviceWorker?.addEventListener?.('message', onSwMessage as EventListener);
+    return () => {
+      navigator.serviceWorker?.removeEventListener?.('message', onSwMessage as EventListener);
+    };
+  }, [consumeNativeTargetNow, fetchPendingCallIntoUi]);
+
+  // Web Push notification fallback: opened from a system notification click
+  // with a chat deep link while no client was focused.
+  useEffect(() => {
+    if (!user) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const chatId = params.get('chatId');
+      if (chatId) {
+        setActiveTab('chats');
+        setActiveChatId(chatId);
+        params.delete('chatId');
+        const qs = params.toString();
+        window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+      } else if (params.get('open') === 'calls') {
+        setActiveTab('calls');
+      }
+    } catch {
+      // URL deep-link handling is best-effort.
+    }
+  }, [user?.id]);
+
+  // Load chats when authenticated
   useEffect(() => {
     if (!user) return;
     refreshChats();
-    ensureUserE2EEKeypair(user.id)
-      .then(async ({ publicKeyJwk }) => {
-        if (user.public_key_jwk !== publicKeyJwk) {
-          const updated = await apiRequest<{ user: UserProfile }>('/api/profile', {
-            method: 'PATCH',
-            body: { publicKeyJwk },
-          });
-          setUser(updated.user);
-        }
-      })
-      .catch(() => {});
   }, [user?.id, refreshChats]);
 
   const sendWs = useCallback((event: string, payload: Record<string, unknown>) => {
@@ -315,9 +427,19 @@ export default function App() {
                   activeChatIdRef.current === msg.chatId;
                 if (!viewingSame && userRef.current?.notif_messages === 1) {
                   const preview = msg.isEncrypted
-                    ? 'رسالة مشفرة جديدة'
+                    ? 'رسالة جديدة'
                     : msg.content || (msg.type !== 'text' ? 'مرفق جديد' : 'رسالة جديدة');
                   showBrowserNotification(msg.senderName || 'الثريا', preview, `msg-${msg.chatId}`);
+                  const mutedChat = chatsRef.current.find((c) => c.id === msg.chatId);
+                  if (!mutedChat || mutedChat.mutedUntil <= Date.now()) {
+                    if (!playedSoundIdsRef.current.has(msg.id)) {
+                      playedSoundIdsRef.current.add(msg.id);
+                      if (playedSoundIdsRef.current.size > 300) {
+                        playedSoundIdsRef.current.delete(playedSoundIdsRef.current.values().next().value as string);
+                      }
+                      playReceiveSound();
+                    }
+                  }
                 }
               }
               refreshChats();
@@ -340,32 +462,28 @@ export default function App() {
             } else if (event === 'typing:start') {
               const chatId = String(payload.chatId || '');
               const uid = String(payload.userId || '');
-              if (chatId && uid) {
-                const timerKey = `${chatId}:${uid}`;
-                const previousTimer = typingTimersRef.current.get(timerKey);
-                if (previousTimer) window.clearTimeout(previousTimer);
-                setTypingMap((prev) => ({
-                  ...prev,
-                  [chatId]: Array.from(new Set([...(prev[chatId] || []), uid])),
-                }));
-                // Clear stale "typing..." indicators if a stop event is lost on a weak connection.
-                const timer = window.setTimeout(() => {
-                  setTypingMap((prev) => ({
-                    ...prev,
-                    [chatId]: (prev[chatId] || []).filter((id) => id !== uid),
-                  }));
-                  typingTimersRef.current.delete(timerKey);
-                }, 5000);
-                typingTimersRef.current.set(timerKey, timer);
-              }
+              setTypingMap((prev) => ({
+                ...prev,
+                [chatId]: Array.from(new Set([...(prev[chatId] || []), uid])),
+              }));
             } else if (event === 'typing:stop') {
               const chatId = String(payload.chatId || '');
               const uid = String(payload.userId || '');
-              const timerKey = `${chatId}:${uid}`;
-              const previousTimer = typingTimersRef.current.get(timerKey);
-              if (previousTimer) window.clearTimeout(previousTimer);
-              typingTimersRef.current.delete(timerKey);
               setTypingMap((prev) => ({
+                ...prev,
+                [chatId]: (prev[chatId] || []).filter((id) => id !== uid),
+              }));
+            } else if (event === 'recording:start') {
+              const chatId = String(payload.chatId || '');
+              const uid = String(payload.userId || '');
+              setRecordingMap((prev) => ({
+                ...prev,
+                [chatId]: Array.from(new Set([...(prev[chatId] || []), uid])),
+              }));
+            } else if (event === 'recording:stop') {
+              const chatId = String(payload.chatId || '');
+              const uid = String(payload.userId || '');
+              setRecordingMap((prev) => ({
                 ...prev,
                 [chatId]: (prev[chatId] || []).filter((id) => id !== uid),
               }));
@@ -414,7 +532,7 @@ export default function App() {
                   prev ? { ...prev, incomingOffer: payload.offer as RTCSessionDescriptionInit } : null
                 );
               }
-              setWsSignalQueue((prev) => [...prev.slice(-80), { event, payload }]);
+              setWsSignalQueue((prev) => [...prev.slice(-300), { event, payload }]);
             }
           } catch {
             // ignore
@@ -477,13 +595,43 @@ export default function App() {
   const handleLogout = async () => {
     await unregisterNativePush();
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
-    await signOutGoogleSafely().catch(() => {});
     setAuthToken(null);
+    nativeSyncSessionToken(null);
     setUser(null);
     setRequires2FA(false);
     setChats([]);
     setActiveChatId(null);
   };
+
+  // Android hardware back: close the open conversation, return from any tab,
+  // then let the phone exit the app only from the main chats screen.
+  useEffect(() => {
+    let handle: { remove: () => Promise<void> } | null = null;
+    let disposed = false;
+    void CapacitorApp.addListener('backButton', ({ canGoBack }) => {
+      if (activeCallRef.current) {
+        setActiveCall(null);
+        return;
+      }
+      if (activeChatId) {
+        setActiveChatId(null);
+        return;
+      }
+      if (activeTab !== 'chats') {
+        setActiveTab('chats');
+        return;
+      }
+      if (canGoBack) window.history.back();
+      else void CapacitorApp.exitApp();
+    }).then((listener) => {
+      if (disposed) void listener.remove();
+      else handle = listener;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      if (handle) void handle.remove();
+    };
+  }, [activeChatId, activeTab]);
 
   const handleConfigureAppLock = (pinHash: string | null, bioCred: string | null) => {
     if (pinHash) {
@@ -525,6 +673,20 @@ export default function App() {
 
   const dict = t(lang);
 
+  // Public website home (browser only): specs + download/QR cards. The actual
+  // messenger lives on /web and still requires phone-app QR linking there.
+  if (getPublicRoute() === 'public-home') {
+    return (
+      <PublicHome
+        lang={lang}
+        theme={theme}
+        hasSession={!!user}
+        onToggleLang={handleToggleLang}
+        onToggleTheme={handleToggleTheme}
+      />
+    );
+  }
+
   if (booting) {
     return (
       <div className="min-h-screen bg-[#0B1114] text-white flex flex-col items-center justify-center gap-4">
@@ -536,7 +698,9 @@ export default function App() {
 
   if (!user) {
     return (
-      <AuthScreen
+      <>
+        <AppUpdatePrompt lang={lang} />
+        <AuthScreen
         lang={lang}
         theme={theme}
         initialRequires2FA={requires2FA}
@@ -550,7 +714,8 @@ export default function App() {
           if (u.language) setLang(u.language);
           if (u.theme) setTheme(u.theme);
         }}
-      />
+        />
+      </>
     );
   }
 
@@ -558,6 +723,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col md:flex-row bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100">
+      <AppUpdatePrompt lang={lang} />
       {isAppLocked && appLockHash && (
         <AppLockGate
           lang={lang}
@@ -622,13 +788,13 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveTab(tabKey)}
                   title={label}
-                  className={`relative w-12 h-12 rounded-2xl flex items-center justify-center transition-colors ${
+                  className={`relative w-14 h-14 rounded-[20px] flex items-center justify-center transition-all ${
                     active
                       ? 'bg-[#0D5C54] text-white'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <Icon className="w-5 h-5" />
+                  <span className={`w-10 h-10 rounded-2xl flex items-center justify-center shadow-sm ${active ? 'bg-gradient-to-br from-[#D8B45D] to-[#9A7028] text-white' : 'bg-slate-100 dark:bg-[#1A262D] text-[#0D5C54] dark:text-[#D8B45D]'}`}><Icon className="w-6 h-6" /></span>
                   {badge > 0 && (
                     <span className="absolute -top-1 -end-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#B48A3E] text-white text-[10px] font-mono-tabular flex items-center justify-center">
                       {badge}
@@ -678,7 +844,7 @@ export default function App() {
       </nav>
 
       {/* Main Content Area */}
-      <main className={`flex-1 flex flex-col min-w-0 min-h-0 md:pb-0 ${activeTab === 'chats' && activeChatId ? 'pb-0' : 'pb-16'}`}>
+      <main className={`flex-1 flex flex-col min-w-0 min-h-0 md:pb-0 ${activeTab === 'chats' && activeChatId ? 'pb-0' : 'pb-[calc(4rem+env(safe-area-inset-bottom))]' }`}>
         {activeTab === 'chats' && (
           <ChatWorkspace
             lang={lang}
@@ -688,6 +854,7 @@ export default function App() {
             wsConnected={wsConnected}
             wsSyncTick={wsSyncTick}
             typingMap={typingMap}
+            recordingMap={recordingMap}
             onSelectChat={setActiveChatId}
             onRefreshChats={refreshChats}
             onStartCall={handleStartCall}
@@ -722,7 +889,7 @@ export default function App() {
 
       {/* Mobile Bottom Navigation Bar (<= 15% viewport height) */}
       {!(activeTab === 'chats' && activeChatId) && (
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
+        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-16 pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-[#121B20]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center justify-around px-2">
           {(
             [
               ['chats', MessageSquare, dict.chats, totalUnread],
@@ -738,11 +905,11 @@ export default function App() {
                 key={tabKey}
                 type="button"
                 onClick={() => setActiveTab(tabKey)}
-                className={`relative min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+                className={`relative min-h-[62px] min-w-[58px] flex flex-col items-center justify-center gap-1 text-[11px] font-extrabold ${
                   active ? 'text-[#0D5C54] dark:text-[#1F9D8B]' : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                <Icon className="w-5 h-5" />
+                <span className={`w-10 h-10 rounded-2xl flex items-center justify-center shadow-sm ${active ? 'bg-gradient-to-br from-[#D8B45D] to-[#9A7028] text-white shadow-amber-900/20' : 'bg-slate-100 dark:bg-[#1A262D] text-[#0D5C54] dark:text-[#D8B45D]'}`}><Icon className="w-6 h-6" /></span>
                 <span className="truncate max-w-[64px]">{label}</span>
                 {badge > 0 && (
                   <span className="absolute top-1 end-2 min-w-[16px] h-4 px-1 rounded-full bg-[#B48A3E] text-white text-[10px] font-mono-tabular flex items-center justify-center">

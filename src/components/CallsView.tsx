@@ -26,7 +26,7 @@ export const CallsView: React.FC<{
           {lang === 'ar' ? 'سجل المكالمات' : 'Call History'}
         </h2>
         <p className="text-sm text-slate-500 mt-1">
-          {lang === 'ar' ? 'مكالمات صوتية ومرئية مشفرة بين المستخدمين' : 'Encrypted audio and video calls'}
+          {lang === 'ar' ? 'مكالمات صوتية ومرئية بين جهات اتصالك' : 'Audio and video calls with your contacts'}
         </p>
       </div>
 

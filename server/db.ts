@@ -186,7 +186,9 @@ export const SAFE_USER_COLUMNS = `
   id, phone, google_uid, google_email, display_name, bio, avatar_url, role, is_banned,
   two_fa_enabled, totp_enabled, pin_last_verified_at, recovery_email, recovery_email_verified,
   public_key_jwk, privacy_avatar, privacy_status, privacy_last_seen, privacy_groups,
-  notif_messages, notif_calls, notif_statuses, language, theme, last_seen_at, created_at
+  notif_messages, notif_calls, notif_statuses, notif_groups, privacy_online,
+  read_receipts_enabled, typing_visibility, voice_indicator_enabled,
+  language, theme, last_seen_at, created_at
 `;
 
 export async function logAudit(userId: string | null, event: string, detail = '', ip = ''): Promise<void> {

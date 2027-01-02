@@ -180,7 +180,7 @@ test('full feature flow: messaging, media, statuses, calls, push, privacy, admin
     const push = await waitFor(() => pushes.find((p) => p.token === 'alice-device-token-0123456789' && p.data.type === 'message'), 'message push');
     assert.equal(push.notification.title, 'بوب');
     assert.ok(!JSON.stringify(push).includes('سر لا يجب'), 'message text never sent to FCM');
-    assert.equal(push.android.notification.channel_id, 'thuraya_messages');
+    assert.equal(push.android.notification.channel_id, 'thuraya_messages_v2');
     assert.equal(push.data.chatId, chatId);
     assert.ok(oauthCalls >= 1);
     // online user (bob has a WebSocket) gets no push
@@ -209,7 +209,7 @@ test('full feature flow: messaging, media, statuses, calls, push, privacy, admin
     const created = await waitFor(() => bobCallerWs.events.find((e) => e.event === 'call:created'), 'call created');
     bobCallerWs.ws.send(JSON.stringify({ event: 'call:ice', payload: { callId: created.payload.callId, targetUserId: alice.id, candidate: { candidate: 'c1' } } }));
     const callPush = await waitFor(() => pushes.find((p) => p.data.type === 'call'), 'call push');
-    assert.equal(callPush.android.notification.channel_id, 'thuraya_calls');
+    assert.equal(callPush.android.notification.channel_id, 'thuraya_calls_v2');
     assert.equal(callPush.android.ttl, '45s');
     await new Promise((r) => setTimeout(r, 200));
     const aliceWs = await openWs(alice.token); sockets.push(aliceWs.ws);

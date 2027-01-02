@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from './db.ts';
+import { sendWebPushToUser } from './webpush.ts';
 
 // Firebase Cloud Messaging (HTTP v1) sender. Free with any Firebase project.
 // Configure FIREBASE_SERVICE_ACCOUNT_JSON (raw JSON or base64 of it) in the
@@ -93,6 +94,15 @@ const testMode = process.env.NODE_ENV === 'test';
 const OAUTH_URL = (testMode && process.env.FCM_TEST_OAUTH_URL) || 'https://oauth2.googleapis.com/token';
 const FCM_BASE = (testMode && process.env.FCM_TEST_API_BASE) || 'https://fcm.googleapis.com';
 
+// Android notification channels (created by the app/native layer with custom
+// sounds). V2 ids force the new sounds on upgraded installs because Android
+// channels are immutable after creation.
+const CHANNEL_META: Record<PushPayload['channel'], { channelId: string; sound: string }> = {
+  messages: { channelId: 'thuraya_messages_v2', sound: 'thuraya_alert' },
+  calls: { channelId: 'thuraya_calls_v2', sound: 'thuraya_ring' },
+  statuses: { channelId: 'thuraya_statuses', sound: 'default' },
+};
+
 export async function sendPushToUser(userId: string, payload: PushPayload): Promise<number> {
   const account = loadServiceAccount();
   if (!account) return 0;
@@ -114,9 +124,10 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
             priority: 'high',
             ttl: isCall ? '45s' : '86400s',
             notification: {
-              channel_id: `thuraya_${payload.channel}`,
-              sound: 'default',
+              channel_id: CHANNEL_META[payload.channel].channelId,
+              sound: CHANNEL_META[payload.channel].sound,
               tag: payload.data.chatId || payload.data.callId || undefined,
+              visibility: payload.channel === 'calls' ? 'public' : 'private',
             },
           },
         },
@@ -138,4 +149,6 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
 
 export function sendPushInBackground(userId: string, payload: PushPayload): void {
   void sendPushToUser(userId, payload).catch(() => console.warn('FCM send error'));
+  // Browsers/PWA receive the same alert over Web Push independently of FCM.
+  void sendWebPushToUser(userId, payload).catch(() => console.warn('Web push send error'));
 }

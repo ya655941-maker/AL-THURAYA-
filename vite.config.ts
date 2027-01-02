@@ -21,10 +21,9 @@ export default defineConfig(() => {
           theme_color: '#0D5C54',
           background_color: '#0B1114',
           display: 'standalone',
-          start_url: '/',
+          start_url: '/web',
           scope: '/',
           icons: [
-            { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
             {
               src: '/pwa-192x192.png',
               sizes: '192x192',
@@ -46,6 +45,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/push-handler.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/ws/],
         },

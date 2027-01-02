@@ -53,3 +53,26 @@ export async function buildIceServers(userId: string): Promise<IceServer[]> {
   }
   return STUN;
 }
+export interface IceConfig {
+  iceServers: IceServer[];
+  iceTransportPolicy: 'all' | 'relay';
+  ttlSeconds: number;
+  turnAvailable: boolean;
+}
+
+/**
+ * Short-lived ICE config for clients: HMAC TURN credentials (1h guidance;
+ * effective TTL comes from the coturn secret config) and relay-only policy
+ * whenever a TURN server is available, so calls connect through hostile NATs.
+ */
+export async function buildIceConfig(userId: string): Promise<IceConfig> {
+  const iceServers = await buildIceServers(userId);
+  const turnAvailable = iceServers.some((srv) =>
+    (Array.isArray(srv.urls) ? srv.urls.join(',') : String(srv.urls)).includes('turn'));
+  return {
+    iceServers,
+    iceTransportPolicy: turnAvailable ? 'relay' : 'all',
+    ttlSeconds: 3600,
+    turnAvailable,
+  };
+}

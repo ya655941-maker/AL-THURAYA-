@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
+  Download,
   Globe,
   KeyRound,
   Lock,
@@ -14,29 +15,19 @@ import {
   PhoneCall,
   RefreshCw,
   Search,
-  Server,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
+import QRCode from 'qrcode';
+import { getOrCreateDeviceId } from '../utils/deviceId';
 import { WORLD_COUNTRIES, type CountryDialOption } from '../i18n/countries';
 import { t } from '../i18n/translations';
 import {
   apiRequest,
-  DEFAULT_APK_BACKEND_ORIGIN,
-  getActiveBackendOrigin,
-  getSavedServerUrl,
   isNativeApkShell,
   normalizeDigits,
   setAuthToken,
-  setSavedServerUrl,
-  testServerHealth,
 } from '../utils/api';
-import {
-  consumeGoogleRedirectResult,
-  GoogleSignInClientError,
-  signInWithGoogleUnified,
-  signOutGoogleSafely,
-} from '../lib/firebase';
 import type { Language, ThemeMode, TwoFaMethods, UserProfile } from '../types';
 import { AppLogo, PWAInstallButton } from './BrandMark';
 
@@ -51,7 +42,7 @@ interface AuthScreenProps {
   onAuthenticated: (user: UserProfile) => void;
 }
 
-type AuthStep = 'phone' | 'otp' | '2fa' | 'recover_account' | 'recover_pin';
+type AuthStep = 'qr' | 'phone' | 'otp' | '2fa' | 'recover_account' | 'recover_pin';
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   lang,
@@ -64,7 +55,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onAuthenticated,
 }) => {
   const dict = t(lang);
-  const [step, setStep] = useState<AuthStep>(initialRequires2FA ? '2fa' : 'phone');
+  const [step, setStep] = useState<AuthStep>(initialRequires2FA ? '2fa' : isNativeApkShell() ? 'phone' : 'qr');
 
   // Phone + OTP state (Default: Yemen +967)
   const [selectedCountry, setSelectedCountry] = useState<CountryDialOption>(WORLD_COUNTRIES[0]);
@@ -76,21 +67,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [challengeId, setChallengeId] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpChannel, setOtpChannel] = useState<'sms' | 'voice'>('sms');
-  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'twilio' | 'sandbox' | null>(null);
+  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'twilio' | 'infobip' | 'smsto' | 'textbee' | 'sandbox' | null>(null);
   const [sandboxOtp, setSandboxOtp] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
   const [voiceCooldown, setVoiceCooldown] = useState(0);
-
-  // Server connection & APK diagnostics state
-  const [serverPanelOpen, setServerPanelOpen] = useState(() => isNativeApkShell());
-  const [serverUrlInput, setServerUrlInput] = useState(() => getSavedServerUrl() || getActiveBackendOrigin());
-  const [serverHealth, setServerHealth] = useState<{
-    checked: boolean;
-    ok: boolean;
-    smsMode?: string;
-    voiceMode?: string;
-    error?: string;
-  }>({ checked: false, ok: true });
 
   // 2FA gate state (PIN + Google Authenticator TOTP + Voice Call fallback)
   const [pin, setPin] = useState('');
@@ -105,7 +85,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [twoFaCallChallengeId, setTwoFaCallChallengeId] = useState('');
   const [twoFaCallMaskedPhone, setTwoFaCallMaskedPhone] = useState('');
   const [twoFaCallSandboxOtp, setTwoFaCallSandboxOtp] = useState<string | null>(null);
-  const [twoFaCallDeliveryMode, setTwoFaCallDeliveryMode] = useState<'twilio' | 'sandbox' | null>(null);
+  const [twoFaCallDeliveryMode, setTwoFaCallDeliveryMode] = useState<'twilio' | 'infobip' | 'sandbox' | null>(null);
   const [twoFaCallCooldown, setTwoFaCallCooldown] = useState(0);
   const [twoFaCallRequesting, setTwoFaCallRequesting] = useState(false);
   const [hasRecoveryEmail, setHasRecoveryEmail] = useState(initialHasRecoveryEmail);
@@ -120,9 +100,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [sandboxRecCode, setSandboxRecCode] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
-  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
-  const [iframePopupBlocked, setIframePopupBlocked] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
@@ -140,91 +117,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setHasRecoveryEmail(initialHasRecoveryEmail);
     }
   }, [initialRequires2FA, initialTwoFaMethods, initialHasRecoveryEmail]);
-
-  useEffect(() => {
-    testServerHealth().then(async (res) => {
-      if (!res.ok && !isNativeApkShell() && getSavedServerUrl()) {
-        setSavedServerUrl('');
-        const localRes = await testServerHealth('');
-        if (localRes.ok) {
-          setServerUrlInput(window.location.origin);
-          setServerHealth({
-            checked: true,
-            ok: true,
-            smsMode: localRes.smsMode,
-            voiceMode: localRes.voiceMode,
-          });
-          setServerPanelOpen(false);
-          return;
-        }
-      }
-      setServerHealth({ checked: true, ok: res.ok, smsMode: res.smsMode, voiceMode: res.voiceMode, error: res.error });
-      if (!res.ok) setServerPanelOpen(true);
-    });
-  }, []);
-
-  const exchangeGoogleTokenWithServer = async (idToken: string, source: 'android' | 'web') => {
-    const res = await apiRequest<{
-      token: string;
-      requires2FA: boolean;
-      twoFaMethods?: TwoFaMethods;
-      user: UserProfile & { hasRecoveryEmail?: boolean };
-    }>('/api/auth/google', {
-      method: 'POST',
-      body: {
-        idToken,
-        deviceName: navigator.userAgent.includes('Android')
-          ? 'Android Mobile'
-          : navigator.userAgent.includes('iPhone')
-            ? 'iPhone'
-            : 'Desktop Web',
-        deviceOs: source === 'android' ? 'Android APK' : navigator.platform || 'Web',
-      },
-    });
-    setAuthToken(res.token);
-    if (res.requires2FA) {
-      const methods = res.twoFaMethods || { pin: true, totp: false, phoneCall: false };
-      setTwoFaMethods(methods);
-      setTwoFaMode(
-        !methods.pin && methods.totp
-          ? 'totp'
-          : !methods.pin && !methods.totp && methods.phoneCall
-            ? 'call'
-            : 'pin'
-      );
-      setTwoFaCallChallengeId('');
-      setTwoFaCallSandboxOtp(null);
-      setHasRecoveryEmail(!!res.user.hasRecoveryEmail);
-      setPin('');
-      setStep('2fa');
-    } else {
-      onAuthenticated(res.user);
-    }
-  };
-
-  useEffect(() => {
-    let active = true;
-    consumeGoogleRedirectResult(lang)
-      .then(async (redirectRes) => {
-        if (!active || !redirectRes) return;
-        setGoogleLoading(true);
-        try {
-          await exchangeGoogleTokenWithServer(redirectRes.idToken, redirectRes.source);
-        } finally {
-          if (active) setGoogleLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        if (err instanceof GoogleSignInClientError && err.code === 'UNAUTHORIZED_DOMAIN' && err.hostname) {
-          setUnauthorizedDomain(err.hostname);
-        }
-        setError((err as Error).message);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -283,11 +175,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         sandboxOtp?: string;
       }>('/api/auth/request-otp', {
         method: 'POST',
-        body: { phone: fullPhone(), channel },
+        body: { phone: fullPhone(), channel, deviceId: getOrCreateDeviceId() },
       });
       setChallengeId(res.challengeId);
       setOtpChannel(res.channel || channel);
-      setOtpDeliveryMode(res.deliveryMode === 'twilio' ? 'twilio' : 'sandbox');
+      setOtpDeliveryMode(res.deliveryMode === 'twilio' || res.deliveryMode === 'infobip' || res.deliveryMode === 'smsto' || res.deliveryMode === 'textbee' ? res.deliveryMode : 'sandbox');
       setSandboxOtp(res.sandboxOtp || null);
       if (channel === 'voice') {
         setVoiceCooldown(res.resendWaitSeconds || 60);
@@ -301,6 +193,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       } else {
         setCooldown(res.resendWaitSeconds || 60);
         setVoiceCooldown(res.voiceFallbackWaitSeconds ?? 0);
+        if (res.deliveryMode === 'infobip' || res.deliveryMode === 'smsto' || res.deliveryMode === 'textbee') {
+          setInfo(lang === 'ar' ? 'تم إرسال رمز التحقق برسالة SMS إلى رقمك' : 'Verification code sent by SMS');
+        }
       }
       setStep('otp');
     } catch (err) {
@@ -312,9 +207,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           setCooldown(Number(eObj.data.waitSeconds));
         }
       }
-      if (eObj.code === 'SERVER_UNREACHABLE' || eObj.code === 'SERVER_UNAVAILABLE') {
-        setServerPanelOpen(true);
-      }
       setError(eObj.message);
     } finally {
       setLoading(false);
@@ -324,65 +216,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleRequestOtp = async (e?: React.FormEvent) => {
     e?.preventDefault();
     await requestOtp('sms');
-  };
-
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setInfo(null);
-    setUnauthorizedDomain(null);
-    setIframePopupBlocked(false);
-    setGoogleLoading(true);
-    try {
-      const googleRes = await signInWithGoogleUnified(lang);
-      if (!googleRes) {
-        // Redirecting to Google in mobile browser / PWA
-        return;
-      }
-      await exchangeGoogleTokenWithServer(googleRes.idToken, googleRes.source);
-    } catch (err) {
-      const eObj = err as Error & { code?: string; hostname?: string };
-      if (eObj.code === 'UNAUTHORIZED_DOMAIN' && eObj.hostname) {
-        setUnauthorizedDomain(eObj.hostname);
-      } else if (eObj.code === 'IFRAME_POPUP_BLOCKED') {
-        setIframePopupBlocked(true);
-      }
-      if (eObj.code === 'SERVER_UNREACHABLE' || eObj.code === 'SERVER_UNAVAILABLE') {
-        setServerPanelOpen(true);
-      }
-      setError(eObj.message);
-    } finally {
-      setGoogleLoading(false);
-    }
-  };
-
-  const handleSaveAndTestServer = async (overrideUrl?: string) => {
-    setError(null);
-    setInfo(null);
-    const targetUrl = overrideUrl !== undefined ? overrideUrl : serverUrlInput;
-    const normalized = setSavedServerUrl(targetUrl);
-    if (normalized) setServerUrlInput(normalized);
-    const res = await testServerHealth(normalized);
-    setServerHealth({ checked: true, ok: res.ok, smsMode: res.smsMode, voiceMode: res.voiceMode, error: res.error });
-    if (res.ok) {
-      setInfo(
-        lang === 'ar'
-          ? `الخادم متصل بنجاح (${res.smsMode === 'twilio' ? 'خدمة SMS + مكالمات Twilio مفعلة' : 'تنبيه: مفاتيح Twilio غير مضافة — يعمل بالوضع التجريبي'})`
-          : `Server connected (${res.smsMode === 'twilio' ? 'Twilio Live' : 'Sandbox OTP'})`
-      );
-    } else {
-      setError(
-        lang === 'ar'
-          ? `تعذر الاتصال بالخادم: ${res.error || 'غير متاح'}`
-          : `Server unreachable (${res.error || '404'})`
-      );
-    }
-  };
-
-  const handleResetServerUrl = async () => {
-    setSavedServerUrl('');
-    const fallback = isNativeApkShell() ? DEFAULT_APK_BACKEND_ORIGIN : window.location.origin;
-    setServerUrlInput(fallback);
-    await handleSaveAndTestServer(isNativeApkShell() ? DEFAULT_APK_BACKEND_ORIGIN : '');
   };
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
@@ -400,6 +233,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         body: {
           challengeId,
           code: otpCode.trim(),
+          deviceId: getOrCreateDeviceId(),
           displayName: displayName.trim(),
           deviceName: navigator.userAgent.includes('Android')
             ? 'Android Mobile'
@@ -453,7 +287,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
       setTwoFaCallChallengeId(res.challengeId);
       setTwoFaCallMaskedPhone(res.maskedPhone || '');
-      setTwoFaCallDeliveryMode(res.deliveryMode === 'twilio' ? 'twilio' : 'sandbox');
+      setTwoFaCallDeliveryMode(res.deliveryMode === 'twilio' || res.deliveryMode === 'infobip' ? res.deliveryMode : 'sandbox');
       setTwoFaCallSandboxOtp(res.sandboxOtp || null);
       setTwoFaCallCooldown(res.resendWaitSeconds || 45);
       setInfo(
@@ -606,17 +440,107 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handleSwitchAccount = async () => {
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
-    await signOutGoogleSafely().catch(() => {});
     setAuthToken(null);
     setPin('');
     setTwoFaCallChallengeId('');
     setTwoFaCallSandboxOtp(null);
     setTwoFaCallCooldown(0);
-    setStep('phone');
+    setStep(isNativeApkShell() ? 'phone' : 'qr');
   };
 
+  // QR linked login (browser): start a link, render its QR, poll until the
+  // phone app confirms with its already-authenticated session.
+  const [qrImageUrl, setQrImageUrl] = useState('');
+  const [qrTokenText, setQrTokenText] = useState('');
+  const [qrSecondsLeft, setQrSecondsLeft] = useState(0);
+  const [qrExpired, setQrExpired] = useState(false);
+  const [qrDenied, setQrDenied] = useState(false);
+  const qrSessionRef = useRef<{ linkId: string; pollSecret: string } | null>(null);
+
+  const startQrLogin = async () => {
+    setError(null);
+    setInfo(null);
+    setQrExpired(false);
+    setQrDenied(false);
+    setQrImageUrl('');
+    try {
+      const res = await apiRequest<{ linkId: string; qrToken: string; pollSecret: string; expiresAt: number }>('/api/auth/qr/start', {
+        method: 'POST',
+        body: {},
+      });
+      qrSessionRef.current = { linkId: res.linkId, pollSecret: res.pollSecret };
+      setQrTokenText(res.qrToken);
+      setQrSecondsLeft(Math.max(1, Math.round((res.expiresAt - Date.now()) / 1000)));
+      const payload = JSON.stringify({ app: 'thuraya', type: 'qr-login', token: res.qrToken });
+      const url = await QRCode.toDataURL(payload, { width: 300, margin: 2 });
+      setQrImageUrl(url);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    if (step !== 'qr' || qrSessionRef.current) return;
+    void startQrLogin();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== 'qr' || qrSecondsLeft <= 0) return;
+    const id = window.setTimeout(() => setQrSecondsLeft((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(id);
+  }, [step, qrSecondsLeft]);
+
+  useEffect(() => {
+    if (step !== 'qr') return;
+    const id = window.setInterval(async () => {
+      const session = qrSessionRef.current;
+      if (!session) return;
+      try {
+        const res = await apiRequest<{
+          status: string;
+          token?: string;
+          requires2FA?: boolean;
+          twoFaMethods?: TwoFaMethods;
+          user?: UserProfile & { hasRecoveryEmail?: boolean };
+        }>('/api/auth/qr/poll', { method: 'POST', body: session });
+        if (res.status === 'expired') {
+          qrSessionRef.current = null;
+          setQrExpired(true);
+        } else if (res.status === 'denied') {
+          qrSessionRef.current = null;
+          setQrDenied(true);
+        } else if (res.status === 'approved' && res.token && res.user) {
+          qrSessionRef.current = null;
+          setAuthToken(res.token);
+          if (res.requires2FA) {
+            const methods = res.twoFaMethods || { pin: true, totp: false, phoneCall: true };
+            setTwoFaMethods(methods);
+            setTwoFaMode(
+              !methods.pin && methods.totp
+                ? 'totp'
+                : !methods.pin && !methods.totp && methods.phoneCall
+                  ? 'call'
+                  : 'pin'
+            );
+            setTwoFaCallChallengeId('');
+            setTwoFaCallSandboxOtp(null);
+            setHasRecoveryEmail(!!res.user.hasRecoveryEmail);
+            setPin('');
+            setStep('2fa');
+          } else {
+            onAuthenticated(res.user);
+          }
+        }
+      } catch {
+        // Transient poll errors are ignored; polling continues.
+      }
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [step]);
+
   return (
-    <div className="min-h-screen w-full bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="auth-screen-shell min-h-screen w-full bg-[#F6F8F8] dark:bg-[#0B1114] text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Top Bar */}
       <header className="w-full border-b border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-[#121B20]/80 backdrop-blur-md px-4 sm:px-8 py-3 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
@@ -629,6 +553,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton lang={lang} compact />
+          {!isNativeApkShell() && (
+            <a
+              href="/al-thuraya.apk?v=3"
+              download="al-thuraya.apk"
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#B48A3E] hover:bg-[#9A7532] text-white text-sm font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <Download size={16} />
+              <span>{lang === 'ar' ? 'تحميل APK' : 'Download APK'}</span>
+            </a>
+          )}
           <button
             type="button"
             onClick={onToggleLang}
@@ -656,51 +590,93 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {error && (
               <div className="mb-5 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 text-sm space-y-2.5">
                 <div>{error}</div>
-                {unauthorizedDomain && (
-                  <div className="p-2.5 rounded-lg bg-white/80 dark:bg-[#0B1114] border border-red-200/70 dark:border-red-900/40 text-xs text-slate-800 dark:text-slate-200 space-y-2">
-                    <div className="font-semibold">
-                      {lang === 'ar'
-                        ? 'انسخ هذا النطاق وأضفه في Firebase Console -> Authentication -> Settings -> Authorized domains:'
-                        : 'Copy this domain and add it in Firebase Console -> Authentication -> Settings -> Authorized domains:'}
-                    </div>
-                    <div className="flex items-center gap-2" dir="ltr">
-                      <code className="flex-1 px-2.5 py-1.5 rounded bg-slate-100 dark:bg-[#121B20] font-mono-tabular text-[11px] break-all">
-                        {unauthorizedDomain}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (navigator.clipboard?.writeText) {
-                            navigator.clipboard
-                              .writeText(unauthorizedDomain)
-                              .then(() => setInfo(lang === 'ar' ? 'تم نسخ النطاق بنجاح' : 'Domain copied'))
-                              .catch(() => {});
-                          }
-                        }}
-                        className="min-h-[34px] px-2.5 rounded-lg bg-[#0D5C54] text-white text-[11px] font-semibold flex items-center gap-1 shrink-0"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>{lang === 'ar' ? 'نسخ' : 'Copy'}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {iframePopupBlocked && typeof window !== 'undefined' && (
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D5C54] text-white text-xs font-semibold"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>{lang === 'ar' ? 'فتح التطبيق في تبويب مستقل' : 'Open App in New Tab'}</span>
-                  </a>
-                )}
               </div>
             )}
             {info && (
               <div className="mb-5 p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-200 text-sm">
                 {info}
+              </div>
+            )}
+
+            {step === 'qr' && (
+              <div className="space-y-5 text-center">
+                <div>
+                  <h2 className="text-2xl font-bold text-slate-900 dark:text-white">
+                    {lang === 'ar' ? 'تسجيل الدخول الآمن عبر QR' : 'Secure Sign-In via QR'}
+                  </h2>
+                  <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {lang === 'ar'
+                      ? 'التطبيق يعمل على الهاتف فقط. امسح هذا الرمز بتطبيق الثريا في هاتفك وسيتم تسجيل دخولك هنا فوراً بحسابك نفسه.'
+                      : 'The app runs on your phone only. Scan this code with the AL THURAYA app on your phone to sign in here instantly with your account.'}
+                  </p>
+                </div>
+                <div className="mx-auto w-fit rounded-3xl bg-white p-4 border border-slate-200 dark:border-slate-700 shadow-sm">
+                  {qrImageUrl ? (
+                    <img src={qrImageUrl} alt="QR" className="w-56 h-56" />
+                  ) : (
+                    <div className="w-56 h-56 flex items-center justify-center text-slate-400 text-sm">...</div>
+                  )}
+                </div>
+                {!qrExpired && !qrDenied && qrSecondsLeft > 0 && (
+                  <p className="text-xs text-slate-500 font-mono-tabular">
+                    {lang === 'ar' ? `ينتهي الرمز خلال ${qrSecondsLeft} ثانية` : `Code expires in ${qrSecondsLeft}s`}
+                  </p>
+                )}
+                {(qrExpired || qrDenied) && (
+                  <div className="space-y-3">
+                    <p className="text-sm font-medium text-red-600 dark:text-red-400">
+                      {qrDenied
+                        ? lang === 'ar'
+                          ? 'تم رفض الربط من الهاتف'
+                          : 'Linking declined on the phone'
+                        : lang === 'ar'
+                          ? 'انتهت صلاحية الرمز'
+                          : 'Code expired'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        qrSessionRef.current = null;
+                        void startQrLogin();
+                      }}
+                      className="min-h-[44px] px-5 rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] text-white text-sm font-semibold"
+                    >
+                      {lang === 'ar' ? 'إنشاء رمز جديد' : 'Generate new code'}
+                    </button>
+                  </div>
+                )}
+                <ol className="text-start text-xs leading-relaxed text-slate-500 dark:text-slate-400 space-y-1.5 list-decimal list-inside max-w-sm mx-auto">
+                  <li>{lang === 'ar' ? 'حمّل تطبيق الثريا إلى هاتفك وسجّل الدخول برقمك' : 'Install AL THURAYA on your phone and sign in with your number'}</li>
+                  <li>{lang === 'ar' ? 'افتح الإعدادات ← الأجهزة والجلسات ← ربط متصفح عبر QR' : 'Open Settings → Linked Devices → Link a Browser via QR'}</li>
+                  <li>{lang === 'ar' ? 'امسح الرمز وأكّد الربط في هاتفك' : 'Scan the code and confirm on your phone'}</li>
+                </ol>
+                <div className="space-y-1.5 max-w-sm mx-auto">
+                  <input
+                    readOnly
+                    value={qrTokenText}
+                    onFocus={(e) => e.target.select()}
+                    dir="ltr"
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-[11px] font-mono-tabular text-center"
+                  />
+                  <p className="text-[11px] text-slate-400">
+                    {lang === 'ar'
+                      ? 'أو انسخ هذا الرمز والصقه يدوياً في التطبيق إذا تعذّر المسح بالكاميرا'
+                      : 'Or copy this code and paste it manually in the app if scanning fails'}
+                  </p>
+                </div>
+                <a
+                  href="/al-thuraya.apk?v=3" download="al-thuraya.apk"
+                  className="inline-flex min-h-[48px] px-5 rounded-xl border border-[#0D5C54]/40 bg-[#0D5C54]/5 text-[#0D5C54] dark:text-[#1F9D8B] text-sm font-semibold items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{lang === 'ar' ? 'تحميل التطبيق للهاتف' : 'Download the phone app'}</span>
+                </a>
+
+                <div className="text-center">
+                  <a href="/" className="text-xs font-medium text-slate-500 hover:text-[#0D5C54] dark:hover:text-[#1F9D8B] hover:underline">
+                    {lang === 'ar' ? 'العودة إلى الصفحة الرئيسية للموقع' : 'Back to the website home page'}
+                  </a>
+                </div>
               </div>
             )}
 
@@ -788,7 +764,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     {dict.phoneNumber}
                   </label>
                   <div className="flex items-center gap-2" dir="ltr">
-                    <span className="min-h-[46px] px-3.5 rounded-xl bg-slate-100 dark:bg-[#1A262D] border border-slate-200 dark:border-slate-700 flex items-center text-sm font-mono-tabular">
+                    <span className="min-h-[52px] min-w-[52px] w-[52px] rounded-full bg-gradient-to-br from-[#D9B45B] to-[#9A7028] text-white border-2 border-white/80 dark:border-[#263A42] shadow-md flex items-center justify-center text-sm font-extrabold font-mono-tabular">
                       {countryCode}
                     </span>
                     <input
@@ -796,7 +772,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       required
                       value={phoneInput}
                       onChange={(e) => setPhoneInput(e.target.value)}
-                      placeholder={countryCode === '+967' ? '771234567' : '501234567'}
+                      placeholder={lang === 'ar' ? 'ادخل رقمك' : 'Enter your number'}
                       className="flex-1 min-h-[46px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
                     />
                   </div>
@@ -810,14 +786,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     type="text"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder={lang === 'ar' ? 'أدخل الاسم' : 'Enter your name'}
+                    placeholder={lang === 'ar' ? 'ادخل اسمك' : 'Enter your name'}
                     className="w-full min-h-[46px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
                   />
                 </div>
 
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-[12px] leading-relaxed text-amber-800 dark:text-amber-200">
+                  {lang === 'ar'
+                    ? 'تنبيه مهم: تأكد أن رقم الهاتف هو رقمك الشخصي وتملكه فعلاً، لأن رمز التحقق سيُرسل إليه عبر SMS. لديك محاولتان فقط لإدخال الرمز الصحيح خلال 5 دقائق؛ الخطأ مرتين أو انتهاء الوقت يوقف جهازك عن طلب رموز جديدة لمدة 10 ساعات.'
+                    : 'Important: make sure this is your own personal phone number, because the verification code will be sent to it by SMS. You have only 2 attempts to enter the correct code within 5 minutes; two mistakes or expiry will block this device from requesting new codes for 10 hours.'}
+                </div>
+
                 <button
                   type="submit"
-                  disabled={loading || googleLoading}
+                  disabled={loading}
                   className="w-full min-h-[48px] rounded-xl bg-[#0D5C54] hover:bg-[#0A4A43] disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
                 >
                   <Phone className="w-4 h-4" />
@@ -826,7 +808,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="button"
-                  disabled={loading || googleLoading}
+                  disabled={loading}
                   onClick={() => requestOtp('voice')}
                   className="w-full min-h-[44px] rounded-xl border border-[#B48A3E]/50 bg-[#B48A3E]/10 hover:bg-[#B48A3E]/20 disabled:opacity-60 text-[#8F6A25] dark:text-[#F3D999] font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
                 >
@@ -836,39 +818,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       ? 'أو التحقق عبر مكالمة صوتية فورية (إذا لم تصل SMS)'
                       : 'Or verify via instant Voice Call'}
                   </span>
-                </button>
-
-                <div className="flex items-center gap-3">
-                  <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
-                  <span className="text-xs text-slate-400 font-medium">{dict.orSeparator}</span>
-                  <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={loading || googleLoading}
-                  onClick={handleGoogleSignIn}
-                  className="w-full min-h-[48px] rounded-xl bg-white dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-[#1A262D] disabled:opacity-60 text-slate-800 dark:text-slate-100 font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors"
-                >
-                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                    />
-                  </svg>
-                  <span>{googleLoading ? '...' : dict.continueWithGoogle}</span>
                 </button>
 
                 <button
@@ -883,104 +832,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   {dict.lostPhoneRecover}
                 </button>
 
-                <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setServerPanelOpen((v) => !v)}
-                    className="w-full min-h-[38px] text-xs font-medium text-slate-600 dark:text-slate-400 flex items-center justify-between gap-2"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <Server className="w-3.5 h-3.5" />
-                      <span>
-                        {lang === 'ar' ? 'إعداد اتصال الخادم وخدمة الإرسال' : 'Server & SMS Delivery Status'}
-                      </span>
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
-                        !serverHealth.checked
-                          ? 'bg-slate-200 dark:bg-slate-800 text-slate-600'
-                          : serverHealth.ok
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-red-500/15 text-red-600 dark:text-red-300'
-                      }`}
-                    >
-                      {!serverHealth.checked
-                        ? '...'
-                        : serverHealth.ok
-                          ? serverHealth.smsMode === 'twilio'
-                            ? lang === 'ar'
-                              ? 'متصل (SMS فعلي)'
-                              : 'Connected (SMS Live)'
-                            : lang === 'ar'
-                              ? 'متصل (وضع تجريبي)'
-                              : 'Connected (Sandbox)'
-                          : lang === 'ar'
-                            ? 'غير متصل'
-                            : 'Offline'}
-                    </span>
-                  </button>
-
-                  {serverPanelOpen && (
-                    <div className="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-600 dark:text-slate-400">
-                          {lang === 'ar' ? 'حالة الخادم:' : 'Server:'}{' '}
-                          <strong className={serverHealth.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'}>
-                            {serverHealth.ok ? (lang === 'ar' ? 'متصل' : 'Connected') : lang === 'ar' ? 'غير متصل' : 'Offline'}
-                          </strong>
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400">
-                          {lang === 'ar' ? 'بوابة SMS:' : 'SMS Gateway:'}{' '}
-                          <strong className={serverHealth.smsMode === 'twilio' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                            {serverHealth.smsMode === 'twilio'
-                              ? 'Twilio Live'
-                              : lang === 'ar'
-                                ? 'غير مربوط (Sandbox)'
-                                : 'Sandbox'}
-                          </strong>
-                        </span>
-                      </div>
-                      {!serverHealth.ok && serverHealth.error && (
-                        <div className="p-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300 text-[11px]">
-                          {serverHealth.error}
-                        </div>
-                      )}
-                      <div className="flex gap-2" dir="ltr">
-                        <input
-                          type="url"
-                          value={serverUrlInput}
-                          onChange={(e) => setServerUrlInput(e.target.value)}
-                          placeholder={DEFAULT_APK_BACKEND_ORIGIN}
-                          className="flex-1 min-h-[38px] px-2.5 rounded-lg bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-700 text-xs font-mono-tabular"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleSaveAndTestServer()}
-                          className="min-h-[38px] px-3 rounded-lg bg-[#0D5C54] text-white font-semibold shrink-0"
-                        >
-                          {lang === 'ar' ? 'حفظ وفحص' : 'Save & Test'}
-                        </button>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={handleResetServerUrl}
-                          className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
-                        >
-                          {lang === 'ar' ? 'استعادة الرابط الافتراضي' : 'Reset Default URL'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleSaveAndTestServer(isNativeApkShell() ? serverUrlInput : '')}
-                          className="text-[#0D5C54] dark:text-[#1F9D8B] font-semibold flex items-center gap-1"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>{lang === 'ar' ? 'فحص الآن' : 'Re-check'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                <div className="text-center text-[11px] text-slate-400">
+                  <a href="/privacy.html" target="_blank" rel="noreferrer" className="hover:underline">
+                    {lang === 'ar' ? 'سياسة الخصوصية' : 'Privacy Policy'}
+                  </a>
                 </div>
+
               </form>
             )}
 
@@ -1001,6 +858,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <p className="text-sm text-slate-600 dark:text-slate-400 font-mono-tabular" dir="ltr">
                   {fullPhone()}
                 </p>
+
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-[12px] leading-relaxed text-amber-800 dark:text-amber-200">
+                  {lang === 'ar'
+                    ? 'الرمز صالح لمدة 5 دقائق فقط، ولديك محاولتان كحد أقصى. الخطأ مرتين أو انتهاء الوقت يوقف جهازك لمدة 10 ساعات.'
+                    : 'The code is valid for 5 minutes only, with up to 2 attempts. Two mistakes or expiry blocks this device for 10 hours.'}
+                </div>
 
                 {sandboxOtp && (
                   <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-900 dark:text-amber-200 text-xs leading-relaxed space-y-2">
@@ -1480,8 +1343,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <p className="text-sm text-slate-200 leading-relaxed max-w-lg">
               {lang === 'ar'
-                ? 'منصة مراسلة ومكالمات صوتية ومرئية فورية مع تشفير طرف لطرف (ECDH P-256 + AES-GCM)، وحماية خادم مستقلة لرمز التحقق بخطوتين (scrypt).'
-                : 'Real-time encrypted messaging and WebRTC audio/video calling with ECDH P-256 + AES-GCM end-to-end encryption and server-enforced 2FA PIN protection.'}
+                ? 'منصة مراسلة ومكالمات صوتية ومرئية فورية، وحماية خادم مستقلة لرمز التحقق بخطوتين (scrypt).'
+                : 'Real-time messaging and WebRTC audio/video calling, with server-enforced 2FA PIN protection.'}
             </p>
             <div className="grid grid-cols-2 gap-3 pt-2 border-t border-white/15 text-xs text-slate-200">
               <div className="flex items-center gap-2">

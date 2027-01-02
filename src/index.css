@@ -60,3 +60,20 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* AL THURAYA visual refresh: crisp Arabic typography, clear navigation and chat identity. */
+@layer base {
+  html { font-weight: 600; }
+  body, button, input, textarea, select { font-family: "Cairo", "Noto Sans Arabic", system-ui, sans-serif; }
+  button, label, h1, h2, h3, strong { font-weight: 750; }
+}
+.auth-screen-shell { position: relative; isolation: isolate; overflow: hidden; }
+.auth-screen-shell::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .72; background: radial-gradient(ellipse at 15% 18%, rgba(28,116,205,.22), transparent 35%), radial-gradient(ellipse at 85% 72%, rgba(180,138,62,.20), transparent 34%), linear-gradient(145deg, rgba(5,22,54,.98), rgba(8,45,66,.94) 48%, rgba(8,20,43,.98)); }
+.auth-screen-shell::after { content: ""; position: fixed; inset: -20% -10%; z-index: -1; pointer-events: none; opacity: .8; background-image: radial-gradient(2px 2px at 12% 24%, #fff 45%, transparent 55%), radial-gradient(2px 2px at 36% 72%, #e7c879 45%, transparent 55%), radial-gradient(1.5px 1.5px at 61% 31%, #fff 45%, transparent 55%), radial-gradient(2px 2px at 82% 62%, #d6eaff 45%, transparent 55%), radial-gradient(1.5px 1.5px at 93% 17%, #fff 45%, transparent 55%); animation: thuraya-stars 12s linear infinite; }
+@keyframes thuraya-stars { from { transform: translate3d(0,-1%,0); } to { transform: translate3d(-2%,2%,0); } }
+.auth-panel-wrap > section { background: rgba(255,255,255,.96); border-color: rgba(226,232,240,.8); box-shadow: 0 24px 70px rgba(0,0,0,.24); }
+.dark .auth-panel-wrap > section { background: rgba(14,27,37,.94); border-color: rgba(212,175,99,.28); }
+.thuraya-chat-wallpaper::before { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .055; background-image: url('/icon.svg'); background-repeat: no-repeat; background-position: center; background-size: min(58vw, 300px); }
+.thuraya-chat-wallpaper > * { position: relative; }
+@media (prefers-reduced-motion: reduce) { .auth-screen-shell::after { animation: none; } }

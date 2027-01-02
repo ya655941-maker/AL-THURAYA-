@@ -17,3 +17,9 @@ local.properties
 *.keystore
 *.p12
 *.pfx
+
+
+# Server-local runtime data and build caches
+data/
+android/.gradle/
+android/app/build/

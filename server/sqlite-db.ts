@@ -110,6 +110,14 @@ async function ensureDatabase(): Promise<Database> {
         : new SQL.Database();
       database.run('PRAGMA foreign_keys = ON');
       database.run(fs.readFileSync(schemaPath, 'utf8'));
+      try {
+        const colsResult = database.exec('PRAGMA table_info(otp_challenges)');
+        const existingCols = new Set(((colsResult[0]?.values || []) as unknown[][]).map((row) => String(row[1])));
+        if (!existingCols.has('ip')) database.run('ALTER TABLE otp_challenges ADD COLUMN ip TEXT');
+        if (!existingCols.has('device_id')) database.run('ALTER TABLE otp_challenges ADD COLUMN device_id TEXT');
+      } catch {
+        // Best-effort column migration; fresh databases already have the columns.
+      }
       activeDatabase = database;
       persist();
       return database;

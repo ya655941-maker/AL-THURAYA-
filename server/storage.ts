@@ -5,7 +5,7 @@ import { ATTACHMENTS_BUCKET, DATA_DIR, getStorageClient, isLocalMode } from './d
 import { generateId } from './crypto.ts';
 import { isAttachmentKey } from './storage-paths.ts';
 
-const SIGNED_URL_TTL_SECONDS = 60 * 60;
+const SIGNED_URL_TTL_SECONDS = 24 * 60 * 60;
 
 export const LOCAL_UPLOAD_DIR = process.env.UPLOADS_DIR
   ? path.resolve(process.env.UPLOADS_DIR)
