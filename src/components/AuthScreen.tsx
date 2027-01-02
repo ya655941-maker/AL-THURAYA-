@@ -583,9 +583,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       </header>
 
       {/* Main Split Content */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+      <main className="flex-1 w-full max-w-2xl mx-auto px-4 sm:px-6 py-6 flex justify-center items-start">
         {/* Auth Card */}
-        <section className="lg:col-span-6 bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 flex flex-col justify-between shadow-sm">
+        <section className="w-full max-w-2xl bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-8 flex flex-col justify-between shadow-sm">
           <div>
             {error && (
               <div className="mb-5 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 text-sm space-y-2.5">
@@ -687,93 +687,70 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">{dict.tagline}</p>
                 </div>
 
-                <div className="relative">
-                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    {dict.countryCode}
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setCountryDropdownOpen((o) => !o)}
-                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm flex items-center justify-between gap-2 focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <span className="text-lg leading-none">{selectedCountry.flag}</span>
-                      <span className="font-medium truncate">
-                        {lang === 'ar' ? selectedCountry.nameAr : selectedCountry.nameEn}
-                      </span>
-                      <span className="text-slate-500 font-mono-tabular" dir="ltr">
-                        ({selectedCountry.code})
-                      </span>
-                    </span>
-                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                  </button>
-
-                  {countryDropdownOpen && (
-                    <div className="absolute start-0 end-0 top-[76px] z-30 rounded-2xl bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden">
-                      <div className="p-2.5 border-b border-slate-200 dark:border-slate-800 relative">
-                        <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-5" />
-                        <input
-                          type="text"
-                          autoFocus
-                          value={countrySearch}
-                          onChange={(e) => setCountrySearch(e.target.value)}
-                          placeholder={lang === 'ar' ? 'ابحث باسم الدولة أو الرمز (+967)...' : 'Search country or code (+967)...'}
-                          className="w-full min-h-[38px] ps-9 pe-3 rounded-lg bg-slate-100 dark:bg-[#0B1114] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
-                        />
-                      </div>
-                      <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
-                        {WORLD_COUNTRIES.filter((c) => {
-                          const q = countrySearch.trim().toLowerCase();
-                          if (!q) return true;
-                          return (
-                            c.nameAr.includes(q) ||
-                            c.nameEn.toLowerCase().includes(q) ||
-                            c.code.includes(q) ||
-                            c.code.replace('+', '').includes(q) ||
-                            c.iso.toLowerCase().includes(q)
-                          );
-                        }).map((c) => (
-                          <button
-                            key={c.iso}
-                            type="button"
-                            onClick={() => {
-                              setSelectedCountry(c);
-                              setCountryDropdownOpen(false);
-                              setCountrySearch('');
-                            }}
-                            className={`w-full px-3.5 py-2.5 text-sm flex items-center justify-between gap-3 text-start hover:bg-slate-50 dark:hover:bg-[#1A262D] ${
-                              selectedCountry.iso === c.iso ? 'bg-[#0D5C54]/10 dark:bg-[#1F9D8B]/15 font-semibold' : ''
-                            }`}
-                          >
-                            <span className="flex items-center gap-2.5 truncate">
-                              <span className="text-lg leading-none">{c.flag}</span>
-                              <span className="truncate">{lang === 'ar' ? c.nameAr : c.nameEn}</span>
-                            </span>
-                            <span className="text-xs text-slate-500 font-mono-tabular shrink-0" dir="ltr">
-                              {c.code}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
                 <div>
                   <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                     {dict.phoneNumber}
                   </label>
                   <div className="flex items-center gap-2" dir="ltr">
-                    <span className="min-h-[52px] min-w-[52px] w-[52px] rounded-full bg-gradient-to-br from-[#D9B45B] to-[#9A7028] text-white border-2 border-white/80 dark:border-[#263A42] shadow-md flex items-center justify-center text-sm font-extrabold font-mono-tabular">
-                      {countryCode}
-                    </span>
+                    <div className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setCountryDropdownOpen((o) => !o)}
+                        aria-label={lang === 'ar' ? 'اختيار الدولة' : 'Choose country'}
+                        className="min-h-[50px] min-w-[108px] px-3 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 flex items-center justify-center gap-2 focus:outline-none focus:ring-2 focus:ring-[#D9B45B]"
+                      >
+                        <span className="text-xl leading-none">{selectedCountry.flag}</span>
+                        <span className="font-semibold text-sm font-mono-tabular" dir="ltr">{countryCode}</span>
+                        <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                      </button>
+                      {countryDropdownOpen && (
+                        <div className="absolute start-0 top-[56px] z-40 w-[min(300px,82vw)] rounded-2xl bg-white dark:bg-[#121B20] border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden">
+                          <div className="p-2.5 border-b border-slate-200 dark:border-slate-800 relative">
+                            <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-5" />
+                            <input
+                              type="text"
+                              autoFocus
+                              value={countrySearch}
+                              onChange={(e) => setCountrySearch(e.target.value)}
+                              placeholder={lang === 'ar' ? 'ابحث باسم الدولة أو الرمز (+967)...' : 'Search country or code (+967)...'}
+                              className="w-full min-h-[38px] ps-9 pe-3 rounded-lg bg-slate-100 dark:bg-[#0B1114] text-sm focus:outline-none focus:ring-2 focus:ring-[#D9B45B]"
+                            />
+                          </div>
+                          <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
+                            {WORLD_COUNTRIES.filter((c) => {
+                              const q = countrySearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return c.nameAr.includes(q) || c.nameEn.toLowerCase().includes(q) ||
+                                c.code.includes(q) || c.code.replace('+', '').includes(q) || c.iso.toLowerCase().includes(q);
+                            }).map((c) => (
+                              <button
+                                key={c.iso}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCountry(c);
+                                  setCountryDropdownOpen(false);
+                                  setCountrySearch('');
+                                }}
+                                className={`w-full px-3.5 py-2.5 text-sm flex items-center justify-between gap-3 text-start hover:bg-slate-50 dark:hover:bg-[#1A262D] ${selectedCountry.iso === c.iso ? 'bg-[#D9B45B]/10 font-semibold' : ''}`}
+                              >
+                                <span className="flex items-center gap-2.5 truncate">
+                                  <span className="text-lg leading-none">{c.flag}</span>
+                                  <span className="truncate">{lang === 'ar' ? c.nameAr : c.nameEn}</span>
+                                </span>
+                                <span className="text-xs text-slate-500 font-mono-tabular shrink-0" dir="ltr">{c.code}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     <input
                       type="tel"
                       required
                       value={phoneInput}
                       onChange={(e) => setPhoneInput(e.target.value)}
                       placeholder={lang === 'ar' ? 'ادخل رقمك' : 'Enter your number'}
-                      className="flex-1 min-h-[46px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
+                      className="thuraya-glow-field flex-1 min-w-0 min-h-[50px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#D9B45B]"
                     />
                   </div>
                 </div>
@@ -787,7 +764,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder={lang === 'ar' ? 'ادخل اسمك' : 'Enter your name'}
-                    className="w-full min-h-[46px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#0D5C54]"
+                    className="thuraya-glow-field w-full min-h-[50px] px-4 rounded-xl bg-slate-50 dark:bg-[#0B1114] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#D9B45B]"
                   />
                 </div>
 
@@ -1324,40 +1301,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         </section>
 
-        {/* Visual Showcase & Security Architecture Panel */}
-        <section className="lg:col-span-6 relative rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 min-h-[340px] flex flex-col justify-end">
-          <img
-            src="/src/assets/images/thuraya_celestial_backdrop_1795733872586.jpg"
-            alt="AL THURAYA Security"
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#061619]/95 via-[#061619]/65 to-[#061619]/30" />
-          <div className="relative z-10 p-6 sm:p-8 text-white space-y-5">
-            <div className="flex items-center gap-3">
-              <AppLogo className="w-14 h-14" />
-              <div>
-                <h3 className="text-2xl font-bold">{dict.appName}</h3>
-                <p className="text-sm text-[#F3D999] font-medium">com.thuraya.messenger</p>
-              </div>
-            </div>
-            <p className="text-sm text-slate-200 leading-relaxed max-w-lg">
-              {lang === 'ar'
-                ? 'منصة مراسلة ومكالمات صوتية ومرئية فورية، وحماية خادم مستقلة لرمز التحقق بخطوتين (scrypt).'
-                : 'Real-time messaging and WebRTC audio/video calling, with server-enforced 2FA PIN protection.'}
-            </p>
-            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-white/15 text-xs text-slate-200">
-              <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-[#F3D999] shrink-0" />
-                <span>{lang === 'ar' ? 'تشفير طرف لطرف حقيقي' : 'Real E2EE Messaging'}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-[#F3D999] shrink-0" />
-                <span>{lang === 'ar' ? 'تحقق بخطوتين غير قابل للتجاوز' : 'Server-Enforced 2FA PIN'}</span>
-              </div>
-            </div>
-          </div>
-        </section>
       </main>
     </div>
   );
